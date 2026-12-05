@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import json
+import time
 from pathlib import Path
 
 import pytest
@@ -92,3 +93,76 @@ def test_downloaded_manifest_cannot_rewrite_expected_hashes(targeted, tmp_path):
     (returned / 'artifact-manifest.json').write_text('{"version":"1.2.16","files":{}}')
     with pytest.raises(ValueError, match='清单'):
         targeted.verify_returned_artifact(returned, {'version': '1.2.16', 'files': {'sourcehash.json': 'a'*64}})
+
+
+@pytest.fixture
+def artifact_return(targeted, tmp_path, monkeypatch):
+    batch = tmp_path / 'batch'
+    targeted.register_batch(batch, '1.2.16')
+    (batch / 'verification').mkdir()
+    (batch / 'verification/inputs.json').write_text('{"version":"1.2.16"}')
+    (batch / 'artifact').mkdir()
+    manifest = {'version': '1.2.16', 'files': {
+        'sourcehash.json': 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad'}}
+    (batch / 'artifact/artifact-manifest.json').write_text(json.dumps(manifest))
+    elapsed = [0.0]
+    monkeypatch.setattr(time, 'monotonic', lambda: elapsed[0])
+    monkeypatch.setattr(time, 'sleep', lambda seconds: elapsed.__setitem__(0, elapsed[0] + seconds))
+    monkeypatch.setenv('GITHUB_REPOSITORY', 'example/repo')
+    return batch, manifest, elapsed
+
+
+def test_artifact_index_delay_retries_then_verifies_original_hashes(targeted, artifact_return, monkeypatch):
+    batch, manifest, elapsed = artifact_return
+    calls = []
+
+    def download(command, **options):
+        calls.append(command)
+        if len(calls) < 3:
+            raise targeted.subprocess.CalledProcessError(
+                1, command, stderr='no valid artifacts found to download\n')
+        returned = batch / 'returned'
+        returned.mkdir()
+        (returned / 'artifact-manifest.json').write_text(json.dumps(manifest))
+        (returned / 'sourcehash.json').write_bytes(b'abc')
+        return targeted.subprocess.CompletedProcess(command, 0, stdout='', stderr='')
+
+    monkeypatch.setattr(targeted.subprocess, 'run', download)
+    targeted.verify_return(batch, 'candidate', '123')
+    assert len(calls) == 3 and calls[0] == calls[1] == calls[2]
+    assert 0 < elapsed[0] <= 30
+    receipt = json.loads((batch / 'verification/artifact-receipt.json').read_text())
+    assert receipt['status'] == 'passed' and receipt['files'] == manifest['files']
+
+
+@pytest.mark.parametrize('message', ['HTTP 403: Forbidden',
+                                     'no valid artifacts found to download\npermission denied'])
+def test_other_artifact_errors_fail_without_retry(targeted, artifact_return, monkeypatch, message):
+    batch, _, elapsed = artifact_return
+    calls = []
+
+    def download(command, **options):
+        calls.append(command)
+        raise targeted.subprocess.CalledProcessError(1, command, stderr=message)
+
+    monkeypatch.setattr(targeted.subprocess, 'run', download)
+    with pytest.raises(targeted.subprocess.CalledProcessError):
+        targeted.verify_return(batch, 'candidate', '123')
+    assert len(calls) == 1 and elapsed[0] == 0
+    assert not (batch / 'verification/artifact-receipt.json').exists()
+
+
+def test_artifact_index_retry_stops_within_30_seconds(targeted, artifact_return, monkeypatch):
+    batch, _, elapsed = artifact_return
+    calls = []
+
+    def download(command, **options):
+        calls.append(command)
+        raise targeted.subprocess.CalledProcessError(
+            1, command, stderr='no valid artifacts found to download')
+
+    monkeypatch.setattr(targeted.subprocess, 'run', download)
+    with pytest.raises(targeted.subprocess.CalledProcessError):
+        targeted.verify_return(batch, 'candidate', '123')
+    assert len(calls) > 1 and 0 < elapsed[0] <= 30
+    assert not (batch / 'verification/artifact-receipt.json').exists()

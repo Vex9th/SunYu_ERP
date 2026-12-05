@@ -9,6 +9,8 @@ import re
 import runpy
 import shutil
 import subprocess
+import sys
+import time
 from pathlib import Path
 
 from package_singlefile import ASSETS
@@ -196,8 +198,28 @@ def verify_return(batch: Path, artifact_name: str, run_id: str) -> None:
     if not re.fullmatch(r'[A-Za-z0-9_.-]+', artifact_name) or not re.fullmatch(r'[0-9]+', run_id):
         raise ValueError('无效的 artifact 名称或 run ID')
     returned = batch / 'returned'
-    subprocess.run(['gh', 'run', 'download', run_id, '--repo', os.environ['GITHUB_REPOSITORY'],
-                    '--name', artifact_name, '--dir', str(returned)], check=True, timeout=300)
+    command = ['gh', 'run', 'download', run_id, '--repo', os.environ['GITHUB_REPOSITORY'],
+               '--name', artifact_name, '--dir', str(returned)]
+    deadline = time.monotonic() + 30
+    while True:
+        try:
+            subprocess.run(command, check=True, timeout=300, capture_output=True, encoding='utf-8')
+            break
+        except subprocess.CalledProcessError as error:
+            detail = (error.stderr or '').strip()
+            remaining = deadline - time.monotonic()
+            # 上传成功后索引可能稍晚可见；权限、下载或其他错误不属于这个窗口。
+            if (error.returncode != 1 or detail != 'no valid artifacts found to download'
+                    or remaining <= 0):
+                if detail:
+                    print(detail, file=sys.stderr)
+                raise
+            delay = min(2.0, remaining)
+            print(f'artifact 索引暂不可见，{delay:g} 秒后重试（最多等待 30 秒）', flush=True)
+            time.sleep(delay)
+            if time.monotonic() >= deadline:
+                print(detail, file=sys.stderr)
+                raise
     expected = json.loads((batch / 'artifact/artifact-manifest.json').read_text('utf-8'))
     verify_returned_artifact(returned, expected)
     write_json(batch / 'verification/artifact-receipt.json', {
