@@ -11,6 +11,8 @@ import { ActionFeedback, AttachmentField, AttachmentLinks, downloadBlob, errorTe
 import { useProcurementData, type Customer } from './useProcurementData'
 import { useWorkspaceTab, useWorkspaceValue } from '../shared'
 import ProcurementLists from './ProcurementLists'
+import ProcurementExport from './ProcurementExport'
+import ProcurementImportPreview from './ProcurementImportPreview'
 import PurchaseOrderNumberField from './PurchaseOrderNumberField'
 import PurchaseOrderTaxFields from './PurchaseOrderTaxFields'
 import PurchaseOrderPriceFields from './PurchaseOrderPriceFields'
@@ -55,6 +57,7 @@ export default function ProcurementWorkspace({ projectCode, readonly = false, re
   const [files, setFiles] = useState<File[]>([])
   const [downloadBusy, setDownloadBusy] = useState<number | string | null>(null)
   const [, setImportVersion] = useState(0)
+  const [importResult, setImportResult] = useState<ProcurementListDetailDto[]>([])
   const [form] = Form.useForm()
   const [confirm, confirmContext] = Modal.useModal()
   const scope = mutationScope(repository, 'procurement', `${access.namespace}:${projectCode}`)
@@ -93,7 +96,7 @@ export default function ProcurementWorkspace({ projectCode, readonly = false, re
     context.current.mounted = true; context.current.detailSequence++
     const downloadOwner = () => isCurrent() && context.current.can('procurement.lines.export') && context.current.can('sensitive.procurement_prices')
     quoteDownloadOwners.set(scope, downloadOwner)
-    setDialog(null); setOrder(null); setDrawer(false); setDetailError(''); setFiles([]); setSelectedListId(null)
+    setDialog(null); setOrder(null); setDrawer(false); setDetailError(''); setFiles([]); setSelectedListId(null); setImportResult([])
     requestedOrderId.current = null
     return () => {
       context.current.mounted = false; context.current.detailSequence++
@@ -283,6 +286,7 @@ export default function ProcurementWorkspace({ projectCode, readonly = false, re
   async function previewImport(file: File) {
     if (!canAct('procurement.lines.import') || locked) return
     if (!/\.xlsx$/i.test(file.name)) { actions.setError('请选择 .xlsx 采购清单文件'); return }
+    setImportResult([])
     const previous = imports.get(scope)
     if (previous) repository.discardPreviewProcurementImport(projectCode, previous.file)
     const session: ImportSession = { file, name: file.name.replace(/\.xlsx$/i, ''), preview: null }
@@ -294,8 +298,12 @@ export default function ProcurementWorkspace({ projectCode, readonly = false, re
     if (!canAct('procurement.lines.import') || locked || !session?.preview || session.preview.errors.length) return
     try {
       const id = session.preview.id
-      const input = { list_name: required(session.name, '导入后的清单名称'), expected_revision: session.preview.revision }
-      await actions.run('清单导入', async () => { await repository.confirmProcurementImport(projectCode, id, input); if (imports.get(scope) === session) imports.delete(scope) }, () => repository.discardConfirmProcurementImport(projectCode, id, input))
+      const input = { ...(session.preview.lists?.length ? {} : { list_name: required(session.name, '导入后的清单名称') }), expected_revision: session.preview.revision }
+      await actions.run('清单导入', async () => {
+        const result = (await repository.confirmProcurementImport(projectCode, id, input)).data
+        if (imports.get(scope) === session) imports.delete(scope)
+        if (isCurrent()) setImportResult(result.procurement_lists ?? [result.procurement_list])
+      }, () => repository.discardConfirmProcurementImport(projectCode, id, input))
     } catch (failure) { actions.setError(errorText(failure)) }
   }
   async function downloadQuote(item: QuoteExportDto) {
@@ -332,6 +340,9 @@ export default function ProcurementWorkspace({ projectCode, readonly = false, re
         {tab === 'quotes' && <Button type="primary" disabled={locked || !confirmedLists.length || !data.customer || (!access.can('procurement.lines.export') || !access.can('sensitive.procurement_prices'))} onClick={() => open({ kind: 'quote' })}>生成报价单</Button>}
       </Space>} items={[
         { key: 'lists', label: `采购清单 (${data.listPage.total})`, children: <>
+          <div className={styles.toolbar}><Typography.Text type="secondary">清单可导出为 Excel，编辑后在其他项目继续使用。</Typography.Text>
+            <ProcurementExport key={`${scope}:${access.accessRevision}`} projectCode={projectCode} repository={repository} lists={data.catalog.lists} total={data.listPage.total} locked={locked} />
+          </div>
           <ProcurementLists lists={data.lists} selectedId={selectedListId} onSelect={setSelectedListId} loading={Boolean(data.loading['采购清单'])} readonly={readonly} locked={locked}
             onCreate={() => open({ kind: 'list' })} onImport={() => setTab('import')}
             onAddLine={(list) => open({ kind: 'line', list })} onEditList={(list) => open({ kind: 'edit-list', list })}
@@ -348,17 +359,23 @@ export default function ProcurementWorkspace({ projectCode, readonly = false, re
           ]} />
         </> },
         { key: 'import', label: 'Excel 导入', children: <Space orientation="vertical" style={{ width: '100%' }}>
-          <div className={styles.toolbar}><Typography.Text type="secondary">下载模板填写物料 → 上传核对 → 确认生成草稿清单</Typography.Text><Button icon={<DownloadOutlined />} loading={downloadBusy === 'template'} onClick={() => void downloadTemplate()}>下载导入模板</Button></div>
-          {!readonly && <Upload.Dragger accept=".xlsx" maxCount={1} showUploadList={false} disabled={locked || !access.can('procurement.lines.import')} beforeUpload={(file) => { void previewImport(file); return false }}><p className="ant-upload-drag-icon"><InboxOutlined /></p><p>点击或拖入 Excel 采购清单</p><Typography.Text type="secondary">支持 .xlsx 格式，导入前将显示逐行校验结果</Typography.Text></Upload.Dragger>}
+          <div className={styles.toolbar}><Typography.Text type="secondary">上传导出的清单或旧版模板 → 核对分组和价格 → 新建待确认清单</Typography.Text><Button icon={<DownloadOutlined />} loading={downloadBusy === 'template'} onClick={() => void downloadTemplate()}>下载导入模板</Button></div>
+          {!readonly && <Upload.Dragger accept=".xlsx" maxCount={1} showUploadList={false} disabled={locked || !access.can('procurement.lines.import')} beforeUpload={(file) => { void previewImport(file); return false }}><p className="ant-upload-drag-icon"><InboxOutlined /></p><p>点击或拖入 Excel 采购清单</p><Typography.Text type="secondary">支持 .xlsx 格式；保留分组、成本价和报价，全部校验通过后才会导入</Typography.Text></Upload.Dragger>}
           {importSession && <>
             <Typography.Title level={5}>{importSession.file.name}</Typography.Title>
             {importSession.preview ? <>
-              {importSession.preview.errors.length > 0 && <Alert type="error" showIcon title={`发现 ${importSession.preview.errors.length} 处错误，请修正 Excel 后重新上传`} description={<ul>{importSession.preview.errors.map((error, index) => <li key={index}>第 {error.row} 行，第 {error.column} 列 · {error.message}</li>)}</ul>} />}
-              <Table<ProcurementLineInput> size="small" rowKey="previewKey" dataSource={importSession.preview.rows.map((row, index) => ({ ...row, previewKey: index }))} scroll={{ x: 800 }} pagination={{ pageSize: 20 }} columns={[{ title: '序号', dataIndex: 'sequence_no' }, { title: '名称', dataIndex: 'name' }, { title: '品牌', dataIndex: 'brand' }, { title: '型号', dataIndex: 'model' }, { title: '数量', dataIndex: 'quantity' }, { title: '单位', dataIndex: 'unit' }, { title: '成本价', dataIndex: 'unit_cost_cents', render: formatMoney }, { title: '报价', dataIndex: 'quoted_unit_price_cents', render: formatMoney }]} />
-              {!readonly && <div className={styles.importConfirm}><label htmlFor="procurement-import-name">导入后的清单名称</label><Input id="procurement-import-name" aria-label="导入后的清单名称" value={importSession.name} disabled={locked} onChange={(event) => { importSession.name = event.target.value; setImportVersion((value) => value + 1) }} /><Button type="primary" disabled={locked || !access.can('procurement.lines.import') || !importSession.name.trim() || importSession.preview.errors.length > 0} onClick={() => void confirmImport()}>确认导入</Button></div>}
+              <ProcurementImportPreview preview={importSession.preview} />
+              {!readonly && <div className={styles.importConfirm}>
+                {!importSession.preview.lists?.length && <><label htmlFor="procurement-import-name">导入后的清单名称</label><Input id="procurement-import-name" aria-label="导入后的清单名称" value={importSession.name} disabled={locked} onChange={(event) => { importSession.name = event.target.value; setImportVersion((value) => value + 1) }} /></>}
+                <Button type="primary" disabled={locked || !access.can('procurement.lines.import') || (!importSession.preview.lists?.length && !importSession.name.trim()) || importSession.preview.errors.length > 0} onClick={() => void confirmImport()}>{importSession.preview.lists?.length ? `确认导入 ${importSession.preview.lists.length} 份清单` : '确认导入'}</Button>
+              </div>}
             </> : !locked && !readonly && <Button onClick={() => void previewImport(importSession.file)}>重新预览</Button>}
             {!readonly && <Button disabled={locked} onClick={() => { repository.discardPreviewProcurementImport(projectCode, importSession.file); imports.delete(scope); setImportVersion((value) => value + 1) }}>清除预览</Button>}
           </>}
+          {importResult.length > 0 && <Alert type="success" showIcon title={`已新建 ${importResult.length} 份待确认清单`} description={<Space orientation="vertical">{importResult.map((list, index) => <Button key={list.id} type="link" aria-label={`查看导入清单 ${list.name}`} onClick={() => {
+            const page = Math.floor((importResult.length - 1 - index) / data.listPage.page_size) + 1
+            void data.loadLists(page).then(() => { if (isCurrent()) { setSelectedListId(list.id); setTab('lists') } }).catch(() => undefined)
+          }}>{list.name} · {list.line_count} 项物料</Button>)}</Space>} />}
         </Space> },
         { key: 'quotes', label: '客户报价', children: <>
           <div className={styles.toolbar}><Typography.Text type="secondary">报价客户：{data.customer?.name ?? '项目未绑定可用客户'} · 选择已确认物料生成 Excel 报价，历史文件可随时下载。</Typography.Text></div>

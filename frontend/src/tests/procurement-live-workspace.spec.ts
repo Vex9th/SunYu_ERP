@@ -173,6 +173,7 @@ function createRepository(options: {
     previewPurchaseOrderNumber: vi.fn(async () => ({ order_no: 'PO_TEST_20261011_SUP_001' })),
     listSupplierCompanies: vi.fn(async () => liveResult(options.companies ?? [company()])),
     downloadImportTemplate: vi.fn(async () => new Blob(['xlsx'])),
+    exportProcurementLists: vi.fn(async () => new Blob(['xlsx'])),
     previewProcurementImport: vi.fn(async () => liveResult({
       id: 31, project_code: projectCode, filename: '采购清单.xlsx', sha256: 'a'.repeat(64),
       status: 'preview' as const, revision: 1, expires_at: '2026-09-01T08:00:00+08:00',

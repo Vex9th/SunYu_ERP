@@ -800,6 +800,8 @@ function mapAssignment(item: CrewAssignmentDto): DemoCrewAssignmentViewModel {
     scheduled_end_on: item.scheduled_end_on ?? '9999-12-31',
     pay_basis: item.pay_basis,
     rate_cents: item.rate_cents,
+    ...(item.night_shift_rate_cents !== undefined ? { night_shift_rate_cents: item.night_shift_rate_cents } : {}),
+    ...(item.business_trip_rate_cents !== undefined ? { business_trip_rate_cents: item.business_trip_rate_cents } : {}),
     notes: item.notes,
     status: item.status,
   }
@@ -807,6 +809,9 @@ function mapAssignment(item: CrewAssignmentDto): DemoCrewAssignmentViewModel {
 
 function mapLabor(item: LiveLaborEntryDto): DemoLaborEntryViewModel {
   return {
+    ...(item.worker_id !== undefined ? { worker_id: item.worker_id } : {}),
+    ...(item.worker_name !== undefined ? { worker_name: item.worker_name } : {}),
+    ...(item.work_type !== undefined ? { work_type: item.work_type } : {}),
     activity_summary: item.activity_summary,
     revision: item.revision,
     entry_id: item.id,

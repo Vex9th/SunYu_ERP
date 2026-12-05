@@ -61,6 +61,7 @@ export interface ProcurementHttpRepository {
   getProcurementOptions?(projectCode: string): Promise<RepositoryResult<ProcurementOptions>>
   listSupplierCompanies(): Promise<RepositoryResult<CompanyRecord[]>>
   downloadImportTemplate(): Promise<Blob>
+  exportProcurementLists(projectCode: string, listIds?: number[]): Promise<Blob>
   previewProcurementImport(projectCode: string, file: File): Promise<RepositoryResult<ProcurementImportPreviewDto>>
   confirmProcurementImport(projectCode: string, importId: number, input: ProcurementImportConfirmInput): Promise<RepositoryResult<ProcurementImportConfirmDto>>
   listProcurementLists(projectCode: string, query?: PaginationQuery): Promise<RepositoryResult<PagedResult<ProcurementListSummaryDto>>>
@@ -126,6 +127,13 @@ class HttpProcurementRepository implements ProcurementHttpRepository {
 
   downloadImportTemplate(): Promise<Blob> {
     return requestBlob('/api/procurement/import-template.xlsx')
+  }
+
+  exportProcurementLists(projectCode: string, listIds?: number[]): Promise<Blob> {
+    const query = new URLSearchParams()
+    listIds?.forEach(id => query.append('list_ids', String(id)))
+    const suffix = query.size ? `?${query}` : ''
+    return requestBlob(`${projectBasePath(projectCode)}/procurement-list-export.xlsx${suffix}`)
   }
 
   async previewProcurementImport(projectCode: string, file: File): Promise<RepositoryResult<ProcurementImportPreviewDto>> {

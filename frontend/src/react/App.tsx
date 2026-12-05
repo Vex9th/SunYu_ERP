@@ -24,6 +24,7 @@ import {
   ApartmentOutlined,
   AppstoreOutlined,
   DatabaseOutlined,
+  WalletOutlined,
   LogoutOutlined,
   MenuOutlined,
   SettingOutlined,
@@ -62,12 +63,14 @@ const CompaniesPage = lazy(() => import('./CompaniesPage'))
 const SettingsPage = lazy(() => import('./SettingsPage'))
 const ProjectPage = lazy(() => import('./ProjectPage'))
 const InventoryWorkspace = lazy(() => import('./inventory/InventoryWorkspace'))
+const PayrollPage = lazy(() => import('./payroll/PayrollPage'))
 
 const navigation = [
   { key: '/', label: '工作台', icon: <AppstoreOutlined /> },
   { key: '/projects', label: '项目中心', icon: <ApartmentOutlined /> },
   { key: '/companies', label: '公司与联系人', icon: <TeamOutlined /> },
   { key: '/inventory', label: '库存管理', icon: <DatabaseOutlined /> },
+  { key: '/payroll', label: '人员工资', icon: <WalletOutlined /> },
   { key: '/accounts', label: '账号与权限', icon: <SafetyOutlined /> },
   { key: '/settings', label: '系统设置', icon: <SettingOutlined /> },
 ]
@@ -214,7 +217,7 @@ function Shell({
   logout: () => Promise<void>
 }) {
   const { user, can } = useAccess()
-  const visibleNavigation = navigation.filter(item => item.key === '/accounts' || (item.key === '/settings' ? user?.is_owner : item.key === '/companies' ? can('companies.view') : item.key === '/inventory' ? can('inventory.shared.view') || can('inventory.view') : can('projects.view'))).map(item => item.key === '/accounts' && !user?.is_owner ? { ...item, label: '我的账号' } : item)
+  const visibleNavigation = navigation.filter(item => item.key === '/accounts' || (item.key === '/settings' ? user?.is_owner : item.key === '/companies' ? can('companies.view') : item.key === '/inventory' ? can('inventory.shared.view') || can('inventory.view') : item.key === '/payroll' ? can('payroll.view') : can('projects.view'))).map(item => item.key === '/accounts' && !user?.is_owner ? { ...item, label: '我的账号' } : item)
   const location = useLocation()
   const navigate = useNavigate()
   const [mobileNav, setMobileNav] = useState(false)
@@ -314,6 +317,8 @@ function Shell({
                   <Route path="/projects" element={<AccessRoute permission="projects.view"><ProjectsPage /></AccessRoute>} />
                   <Route path="/companies" element={<AccessRoute permission="companies.view"><CompaniesPage /></AccessRoute>} />
                   <Route path="/inventory" element={can('inventory.shared.view') || can('inventory.view') ? <InventoryWorkspace /> : <AccessDenied />} />
+                  <Route path="/payroll" element={<AccessRoute permission="payroll.view"><PayrollPage /></AccessRoute>} />
+                  <Route path="/payroll/workers/:workerId" element={<AccessRoute permission="payroll.view"><PayrollPage /></AccessRoute>} />
                   <Route path="/accounts" element={<AccountsPage />} />
                   <Route path="/settings" element={user?.is_owner ? <SettingsPage /> : <AccessDenied />} />
                   {[

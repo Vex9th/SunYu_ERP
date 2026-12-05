@@ -140,6 +140,7 @@ describe('React 施工工作区', { timeout: 15000 }, () => {
     await waitFor(() => expect(posts).toHaveBeenCalledOnce())
     expect(posts.mock.calls[0]).toEqual(['/api/projects/HTTP-ASSIGN/crew-assignments', {
       worker_id: 1, role: '安装', pay_basis: 'daily', rate_cents: 30000,
+      night_shift_rate_cents: null, business_trip_rate_cents: null,
       scheduled_start_on: localISODate(), scheduled_end_on: localISODate(), notes: null,
     }, expect.any(String)])
     await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
@@ -491,6 +492,7 @@ describe('React 施工工作区', { timeout: 15000 }, () => {
         entries: [
           {
             assignment_id: 10,
+            work_type: 'regular',
             attendance_status: 'present',
             day_fraction: '1.000',
             work_minutes: null,
@@ -499,6 +501,7 @@ describe('React 施工工作区', { timeout: 15000 }, () => {
           },
           {
             assignment_id: 20,
+            work_type: 'regular',
             attendance_status: 'present',
             day_fraction: null,
             work_minutes: 270,

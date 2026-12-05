@@ -437,3 +437,60 @@ describe('React 采购工作区', () => {
     await waitFor(() => expect(repo.createPurchaseOrder).toHaveBeenCalledWith('SY-001', expect.objectContaining({ order_no: 'PO-010', supplier_company_id: 1, lines: [{ procurement_line_id: 1, quantity: '2.000', unit_cost_cents: 1234, overage_reason: null }, { procurement_line_id: 2, quantity: '3.000', unit_cost_cents: 1234, overage_reason: null }] }), []))
   })
 })
+
+it('采购复用导出覆盖全项目，也能选择当前页之外的清单', async () => {
+  const repo = repository()
+  const base = (await repo.getProcurementList('SY-EXPORT', 1)).data
+  const lists = Array.from({ length: 23 }, (_, index) => ({ ...base, id: index + 1, name: `复用清单 ${index + 1}` }))
+  repo.listProcurementLists = async () => ({ source: 'live', data: { items: lists.slice(0, 20), total: 23, page: 1, page_size: 20 } })
+  repo.getProcurementList = async (_, id) => ({ source: 'live', data: lists[id - 1]! })
+  repo.getProcurementOptions = async () => ({ source: 'live', data: { lists, lines: [] } })
+  const exported = vi.fn().mockResolvedValue(new Blob(['excel']))
+  Object.assign(repo, { exportProcurementLists: exported })
+  const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {})
+  Object.defineProperty(URL, 'createObjectURL', { configurable: true, value: vi.fn(() => 'blob:export') })
+  Object.defineProperty(URL, 'revokeObjectURL', { configurable: true, value: vi.fn() })
+  try {
+    render(<ProcurementWorkspace projectCode="SY-EXPORT" repository={repo} customerCompany={{ id: 2, name: '客户甲' }} />)
+    fireEvent.click(await screen.findByRole('tab', { name: /采购清单/ }))
+    fireEvent.click(await screen.findByRole('button', { name: '导出清单' }))
+    let dialog = await screen.findByRole('dialog')
+    await within(dialog).findByText('全部 23 份清单')
+    fireEvent.click(within(dialog).getByRole('button', { name: '下载 Excel' }))
+    await waitFor(() => expect(exported).toHaveBeenCalledWith('SY-EXPORT', undefined))
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+    fireEvent.click(screen.getByRole('button', { name: '导出清单' }))
+    dialog = await screen.findByRole('dialog')
+    fireEvent.click(within(dialog).getByRole('radio', { name: '选择清单' }))
+    fireEvent.mouseDown(within(dialog).getByRole('combobox', { name: '选择导出的清单' }))
+    fireEvent.change(within(dialog).getByRole('combobox', { name: '选择导出的清单' }), { target: { value: '23' } })
+    fireEvent.click(await screen.findByText('复用清单 23'))
+    fireEvent.click(within(dialog).getByRole('button', { name: '下载 Excel' }))
+    await waitFor(() => expect(exported).toHaveBeenLastCalledWith('SY-EXPORT', [23]))
+    expect(click).toHaveBeenCalledTimes(2)
+  } finally { click.mockRestore() }
+})
+
+it('采购复用多清单预览展示分组与空清单，确认后列出新草稿结果', async () => {
+  const repo = repository()
+  const first = (await repo.getProcurementList('SY-MULTI', 1)).data
+  const line = material(1, '复用物料', '2.000')
+  const preview: ProcurementImportPreviewDto = { id: 8, project_code: 'SY-MULTI', filename: '复用.xlsx', sha256: '', status: 'preview', revision: 3, expires_at: '', confirmed_list_id: null, rows: [line], errors: [], created_at: '', updated_at: '' }
+  Object.assign(preview, { lists: [{ group_key: 'A', name: '动力清单', notes: '机房', rows: [line] }, { group_key: 'B', name: '空白备用清单', notes: null, rows: [] }] })
+  repo.previewProcurementImport = async () => ({ source: 'live', data: preview })
+  repo.discardPreviewProcurementImport = () => true
+  repo.discardConfirmProcurementImport = () => true
+  const imported = [{ ...first, id: 10, name: '动力清单', lines: [line], line_count: 1 }, { ...first, id: 11, name: '空白备用清单' }]
+  repo.confirmProcurementImport = vi.fn().mockResolvedValue({ source: 'live', data: { import: preview, procurement_list: imported[0], procurement_lists: imported } })
+  const view = render(<ProcurementWorkspace projectCode="SY-MULTI" repository={repo} customerCompany={{ id: 2, name: '客户甲' }} />)
+  await screen.findByRole('button', { name: '查看清单 弱电物料' })
+  fireEvent.click(screen.getByRole('tab', { name: 'Excel 导入' }))
+  fireEvent.change(view.container.querySelector('input[type="file"]')!, { target: { files: [new File(['xlsx'], '复用.xlsx')] } })
+  await screen.findByText('将新建 2 份待确认清单，共 1 项物料')
+  expect(screen.getByText('空白备用清单')).toBeTruthy()
+  expect(screen.queryByLabelText('导入后的清单名称')).toBeNull()
+  fireEvent.click(screen.getByRole('button', { name: '确认导入 2 份清单' }))
+  await waitFor(() => expect(repo.confirmProcurementImport).toHaveBeenCalledWith('SY-MULTI', 8, { expected_revision: 3 }))
+  expect(await screen.findByText('已新建 2 份待确认清单')).toBeTruthy()
+  expect(screen.getByRole('button', { name: '查看导入清单 动力清单' })).toBeTruthy()
+})

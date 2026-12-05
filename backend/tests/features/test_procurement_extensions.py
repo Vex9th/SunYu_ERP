@@ -529,7 +529,7 @@ def test_import_reports_cell_errors_enforces_limits_and_never_partially_confirms
     assert response.status_code == 422
 
 
-def test_import_reports_duplicate_normalized_business_rows_and_blocks_confirm(
+def test_import_preserves_legitimate_duplicate_material_rows(
     tmp_path: Path,
 ) -> None:
     harness = _build_harness(tmp_path)
@@ -570,30 +570,15 @@ def test_import_reports_duplicate_normalized_business_rows_and_blocks_confirm(
             files={"file": ("duplicate-lines.xlsx", content)},
         )
         assert preview.status_code == 201, preview.text
-        assert preview.json()["rows"] == [_line_payload()]
-        assert preview.json()["errors"] == [
-            {
-                "row": 3,
-                "column": 0,
-                "field": "row",
-                "message": "业务字段重复",
-            }
-        ]
-
+        assert preview.json()["rows"] == [_line_payload(), _line_payload(sequence_no=2)]
+        assert preview.json()["errors"] == []
         confirm = client.post(
-            f"/api/projects/{harness.project_code}/procurement-imports/"
-            f"{preview.json()['id']}/confirm",
-            headers={
-                "Idempotency-Key": "31000000-0000-4000-8000-000000000005"
-            },
-            json={"list_name": "不得创建", "expected_revision": 1},
+            f"/api/projects/{harness.project_code}/procurement-imports/{preview.json()['id']}/confirm",
+            headers={"Idempotency-Key": "31000000-0000-4000-8000-000000000005"},
+            json={"list_name": "重复物料有效", "expected_revision": 1},
         )
-
-    assert confirm.status_code == 409
-    assert confirm.json()["error_code"] == "PROCUREMENT_IMPORT_HAS_ERRORS"
-    with harness.connection() as connection:
-        assert connection.execute("SELECT COUNT(*) FROM procurement_lists").fetchone()[0] == 0
-        assert connection.execute("SELECT COUNT(*) FROM procurement_lines").fetchone()[0] == 0
+    assert confirm.status_code == 201, confirm.text
+    assert len(confirm.json()["procurement_list"]["lines"]) == 2
 
 
 def test_import_rejects_formula_malformed_ooxml_and_zip_bombs(

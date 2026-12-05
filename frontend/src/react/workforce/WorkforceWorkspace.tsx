@@ -3,6 +3,7 @@ import { createUuid } from '../../uuid'
 import { useAccess } from '../access/AccessProvider'
 import { ActivitySummary } from '../activity/ActivitySummary'
 import { OperationHistory } from '../activity/OperationHistory'
+import { WorkerPayrollLink } from './WorkerPayrollLink'
 import {
   useEffect,
   useMemo,
@@ -35,6 +36,7 @@ import type { ColumnsType } from 'antd/es/table'
 import { ApiError, InvalidJsonBodyError } from '../../api'
 import { useWorkspaceTab, useWorkspaceValue } from '../shared'
 import { localISODate } from '../../domain/dates'
+import { effectiveLaborPricing, proratedLaborCost } from '../../domain/labor'
 import {
   formatMoney as rawFormatMoney,
   yuanToCents as parseYuanToCents,
@@ -48,6 +50,7 @@ import type {
   DemoSiteDailyReportViewModel,
   DemoWorkerViewModel,
   LaborEntryBatchInput,
+  LaborWorkType,
   WorkforceDemoViewModel,
 } from '../../domain/workforce'
 import {
@@ -88,6 +91,7 @@ function yuanToCents(value: string) {
 interface LaborDraft {
   revision?: number | null
   attendance: AttendanceStatus
+  workType: LaborWorkType
   fraction: string
   hours: number
   summary: string
@@ -117,6 +121,12 @@ const assignmentLabels = {
   cancelled: '已取消',
 }
 const attendanceLabels = { present: '到场', absent: '缺勤', leave: '请假' }
+const workTypeLabels: Record<LaborWorkType, string> = { regular: '普通', night_shift: '夜班', business_trip: '出差' }
+const dailyQuantityOptions = options({ '1.000': '全天', '0.500': '半天', night_shift: '夜班', business_trip: '出差' })
+function nullableRate(value: unknown): number | null {
+  const text = String(value ?? '').trim()
+  return text ? yuanToCents(text) : null
+}
 const advanceLabels = {
   unreimbursed: '未报销',
   partial: '部分报销',
@@ -303,15 +313,7 @@ export default function WorkforceWorkspace({
     if (readonly) setEditor(null)
   }, [readonly])
   const active = useMemo(
-    () => model ? eligibleAssignments(model, workDate).map((assignment) => {
-      const entry = model.labor_entries.find((item) => item.status === 'active'
-        && item.work_date === workDate && item.assignment_id === assignment.assignment_id)
-      return entry ? {
-        ...assignment,
-        pay_basis: entry.pay_basis ?? assignment.pay_basis,
-        rate_cents: entry.rate_cents ?? assignment.rate_cents,
-      } : assignment
-    }) : [],
+    () => model ? eligibleAssignments(model, workDate) : [],
     [model, workDate],
   )
   const workers = new Map(
@@ -327,6 +329,8 @@ export default function WorkforceWorkspace({
     .filter((worker) => worker.status === 'active')
     .map((worker) => ({ value: worker.worker_id, label: worker.name }))
   const workerName = (id: number) => workers.get(id) ?? `施工员 #${id}`
+  const laborWorkerId = (entry: DemoLaborEntryViewModel) => entry.worker_id ?? assignments.get(entry.assignment_id)?.worker_id ?? 0
+  const laborWorkerName = (entry: DemoLaborEntryViewModel) => entry.worker_name ?? workerName(laborWorkerId(entry))
   const hasWarning = (...sections: string[]) =>
     model?.load_warnings?.some((warning) =>
       sections.includes(warning.section),
@@ -360,12 +364,13 @@ export default function WorkforceWorkspace({
         (item) =>
           item.work_date === workDate &&
           item.status === 'active' &&
-          assignments.get(item.assignment_id)?.worker_id ===
+          laborWorkerId(item) ===
             assignment.worker_id,
       )
       next[assignment.assignment_id] = {
         revision: entry?.revision ?? (repository.source === 'live' ? null : undefined),
         attendance: entry?.attendance_status ?? 'present',
+        workType: entry?.work_type ?? 'regular',
         fraction: entry?.day_fraction ?? '1.000',
         hours: entry?.work_minutes == null ? 8 : entry.work_minutes / 60,
         summary: entry?.work_summary ?? '',
@@ -500,6 +505,7 @@ export default function WorkforceWorkspace({
     submit: Editor['submit'],
     extra?: Editor['extra'],
     permission = tabWrite[activeTab]!,
+    deriveValues?: Editor['deriveValues'],
   ) {
     if (mutationDisabled) return
     const draft = getEditorDraft(repository, projectCode)
@@ -526,6 +532,7 @@ export default function WorkforceWorkspace({
       fields,
       submit,
       extra,
+      deriveValues,
     })
   }
   async function save(values: Values, files: File[]) {
@@ -582,7 +589,9 @@ export default function WorkforceWorkspace({
     open(
       assignment ? '编辑项目安排' : '添加项目工人',
       assignment
-        ? { ...assignment, rate: (assignment.rate_cents / 100).toFixed(2) }
+        ? { ...assignment, rate: (assignment.rate_cents / 100).toFixed(2),
+            night_rate: assignment.night_shift_rate_cents == null ? '' : (assignment.night_shift_rate_cents / 100).toFixed(2),
+            trip_rate: assignment.business_trip_rate_cents == null ? '' : (assignment.business_trip_rate_cents / 100).toFixed(2) }
         : {
             worker_id: workerOptions[0]?.value,
             scheduled_start_on: workDate,
@@ -609,6 +618,8 @@ export default function WorkforceWorkspace({
           required: true,
         },
         { key: 'rate', label: '工资标准', type: 'money', required: true },
+        { key: 'night_rate', label: '夜班工价', type: 'money', help: '独立计价，单位随日薪 / 时薪；留空表示未设置，0 表示零元。' },
+        { key: 'trip_rate', label: '出差工价', type: 'money', help: '独立计价，不叠加普通工资；修改后只用于新的记录。' },
         note,
       ],
       async (values) => {
@@ -619,6 +630,8 @@ export default function WorkforceWorkspace({
           scheduled_end_on: textValue(values, 'scheduled_end_on'),
           pay_basis: textValue(values, 'pay_basis') as 'daily' | 'hourly',
           rate_cents: yuanToCents(textValue(values, 'rate')),
+          night_shift_rate_cents: nullableRate(values.night_rate),
+          business_trip_rate_cents: nullableRate(values.trip_rate),
           notes: optionalText(values, 'notes'),
         }
         if (input.scheduled_end_on < input.scheduled_start_on)
@@ -638,14 +651,14 @@ export default function WorkforceWorkspace({
     const identityLocked = entry.replaces_entry_id !== null
     const salaryFor = (values: Values) => {
       const assignment = assignments.get(numberValue(values, 'assignment_id'))
-      return assignment && assignment.assignment_id === entry.assignment_id
-        ? { ...assignment, pay_basis: entry.pay_basis ?? assignment.pay_basis, rate_cents: entry.rate_cents ?? assignment.rate_cents }
-        : assignment
+      return assignment ? effectiveLaborPricing(assignment, (values.work_type ?? 'regular') as LaborWorkType, entry) : undefined
     }
     open(
       '更正上工记录',
       {
         ...entry,
+        work_type: entry.work_type ?? 'regular',
+        rate: entry.rate_cents == null ? '' : (entry.rate_cents / 100).toFixed(2),
         hours: entry.work_minutes == null ? 8 : entry.work_minutes / 60,
         day_fraction: entry.day_fraction ?? '1.000',
       },
@@ -670,12 +683,17 @@ export default function WorkforceWorkspace({
           required: true,
         },
         {
+          key: 'work_type', label: '上工类型', type: 'select', options: options(workTypeLabels), required: true,
+          visible: (values) => values.attendance_status === 'present',
+        },
+        {
           key: 'day_fraction',
           label: '上工量',
           type: 'select',
           options: options({ '1.000': '全天', '0.500': '半天' }),
           visible: (values) =>
             values.attendance_status === 'present' &&
+            values.work_type === 'regular' &&
             salaryFor(values)?.pay_basis ===
               'daily',
         },
@@ -689,31 +707,35 @@ export default function WorkforceWorkspace({
               'hourly',
           required: true,
         },
+        { key: 'rate', label: '本条工价', type: 'money', required: (values) => values.attendance_status === 'present',
+          visible: (values) => values.attendance_status === 'present', help: '仅保存到这一条记录；不会修改安排或其他历史记录。单位随计薪方式。' },
         { key: 'work_summary', label: '工作内容', type: 'textarea' },
         note,
       ],
       async (values) => {
-        const assignment = salaryFor(values)
-        if (!assignment) throw new InputError('项目安排不存在')
+        const salary = salaryFor(values)
+        if (!salary) throw new InputError('项目安排不存在')
         const present = values.attendance_status === 'present'
         const hours = numberValue(values, 'hours')
         if (
           present &&
-          assignment.pay_basis === 'hourly' &&
+          salary.pay_basis === 'hourly' &&
           (!Number.isFinite(hours) || hours <= 0 || hours > 24)
         )
           throw new InputError('上工小时数必须大于 0 且不超过 24')
         await repository.updateLaborEntry(projectCode, entry.entry_id, {
           expected_revision: values.revision as number | null | undefined,
-          assignment_id: assignment.assignment_id,
+          assignment_id: numberValue(values, 'assignment_id'),
+          work_type: (values.work_type ?? 'regular') as LaborWorkType,
+          ...(present ? { rate_cents: yuanToCents(textValue(values, 'rate')) } : {}),
           work_date: textValue(values, 'work_date'),
           attendance_status: values.attendance_status as AttendanceStatus,
           day_fraction:
-            present && assignment.pay_basis === 'daily'
-              ? textValue(values, 'day_fraction')
+            present && salary.pay_basis === 'daily'
+              ? values.work_type === 'regular' ? textValue(values, 'day_fraction') : '1.000'
               : null,
           work_minutes:
-            present && assignment.pay_basis === 'hourly'
+            present && salary.pay_basis === 'hourly'
               ? Math.round(hours * 60)
               : null,
           work_summary: optionalText(values, 'work_summary'),
@@ -722,17 +744,21 @@ export default function WorkforceWorkspace({
       },
       (values) => {
         const salary = salaryFor(values)
-        const quantity = salary?.pay_basis === 'hourly'
-          ? numberValue(values, 'hours')
-          : Number(textValue(values, 'day_fraction'))
-        const preview = values.attendance_status === 'present' && Number.isFinite(quantity)
-          ? Math.round((salary?.rate_cents ?? 0) * quantity)
+        const hourly = salary?.pay_basis === 'hourly'
+        const quantity = hourly
+          ? Math.round(numberValue(values, 'hours') * 60)
+          : values.work_type === 'regular' ? Math.round(Number(textValue(values, 'day_fraction')) * 1000) : 1000
+        let rate: number | null = null
+        try { rate = nullableRate(values.rate) } catch { /* 输入中暂不展示无效金额。 */ }
+        const preview = values.attendance_status === 'present'
+          ? proratedLaborCost(rate, quantity, hourly ? 60 : 1000)
           : 0
         return (
           <>
             <Alert
               type="info"
-              title={`历史计薪：${formatMoney(salary?.rate_cents ?? 0)} / ${salary?.pay_basis === 'hourly' ? '小时' : '日'}；更正费用预览：${formatMoney(preview)}`}
+              title={`历史计薪：${formatMoney(entry.rate_cents ?? 0)} / ${entry.pay_basis === 'hourly' ? '小时' : '日'}；更正费用预览：${preview == null ? '请填写本条工价' : formatMoney(preview)}`}
+              description={`原保存金额 ${formatMoney(entry.cost_cents)}。确认保存后才更正本条记录；${values.attendance_status !== 'present' ? '缺勤 / 请假不计薪，不修改原工价。' : salary?.pay_basis === 'hourly' ? '按小时计算。' : values.work_type === 'regular' ? '按全天或半天计算。' : `${workTypeLabels[values.work_type as LaborWorkType]}按 1 天独立计价。`}`}
             />
             {identityLocked && (
               <Alert
@@ -742,6 +768,12 @@ export default function WorkforceWorkspace({
             )}
           </>
         )
+      },
+      tabWrite[activeTab]!,
+      (changed, values) => {
+        if (!('assignment_id' in changed) && !('work_type' in changed)) return
+        const rate = salaryFor(values)?.rate_cents
+        return { rate: rate == null ? '' : (rate / 100).toFixed(2) }
       },
     )
   }
@@ -977,34 +1009,56 @@ export default function WorkforceWorkspace({
   function patchDraft(id: number, patch: Partial<LaborDraft>) {
     updateBatch({ drafts: { ...drafts, [id]: { ...drafts[id]!, ...patch } } })
   }
+  const draftPricing = (assignment: DemoCrewAssignmentViewModel) => effectiveLaborPricing(
+    assignment,
+    drafts[assignment.assignment_id]?.workType ?? 'regular',
+    model?.labor_entries.find((entry) => entry.status === 'active' && entry.work_date === workDate
+      && entry.assignment_id === assignment.assignment_id && laborWorkerId(entry) === assignment.worker_id),
+  )
   const draftCost = (assignment: DemoCrewAssignmentViewModel) => {
     const draft = drafts[assignment.assignment_id]
+    const salary = draftPricing(assignment)
     return !draft || draft.attendance !== 'present'
       ? 0
-      : Math.round(
-          assignment.rate_cents *
-            (assignment.pay_basis === 'daily'
-              ? Number(draft.fraction)
-              : draft.hours),
-        )
+      : proratedLaborCost(salary.rate_cents,
+          salary.pay_basis === 'daily'
+            ? draft.workType === 'regular' ? Math.round(Number(draft.fraction) * 1000) : 1000
+            : Math.round(draft.hours * 60),
+          salary.pay_basis === 'daily' ? 1000 : 60)
   }
   async function saveBatch() {
     if (mutationDisabled || blockedLabor || !selected.length) return
+    for (const id of selected) {
+      const assignment = active.find((item) => item.assignment_id === id)!
+      const draft = drafts[id]!
+      const salary = draftPricing(assignment)
+      if (draft.attendance === 'present' && salary.rate_cents == null) {
+        setError(`${workerName(assignment.worker_id)}未设置${workTypeLabels[draft.workType]}工价，请先在项目安排中设置。`)
+        return
+      }
+      if (draft.attendance === 'present' && salary.pay_basis === 'hourly'
+        && (!Number.isFinite(draft.hours) || draft.hours <= 0 || draft.hours > 24)) {
+        setError('上工小时数必须大于 0 且不超过 24')
+        return
+      }
+    }
     const input: LaborEntryBatchInput = {
       work_date: workDate,
       entries: selected.map((id) => {
         const assignment = active.find((item) => item.assignment_id === id)!
         const draft = drafts[id]!
+        const salary = draftPricing(assignment)
         return {
           assignment_id: id,
           ...(draft.revision !== undefined ? { expected_revision: draft.revision } : {}),
           attendance_status: draft.attendance,
+          work_type: draft.workType,
           day_fraction:
-            draft.attendance === 'present' && assignment.pay_basis === 'daily'
-              ? draft.fraction
+            draft.attendance === 'present' && salary.pay_basis === 'daily'
+              ? draft.workType === 'regular' ? draft.fraction : '1.000'
               : null,
           work_minutes:
-            draft.attendance === 'present' && assignment.pay_basis === 'hourly'
+            draft.attendance === 'present' && salary.pay_basis === 'hourly'
               ? Math.round(draft.hours * 60)
               : null,
           work_summary: draft.summary.trim() || null,
@@ -1053,7 +1107,7 @@ export default function WorkforceWorkspace({
     {
       title: '施工员',
       render: (_, row) =>
-        workerName(assignments.get(row.assignment_id)?.worker_id ?? 0),
+        <WorkerPayrollLink id={laborWorkerId(row)} name={laborWorkerName(row)} />,
     },
     {
       title: '出勤',
@@ -1062,12 +1116,14 @@ export default function WorkforceWorkspace({
     },
     {
       title: '上工量',
-      render: (_, row) =>
-        row.day_fraction
+      render: (_, row) => {
+        const quantity = row.day_fraction
           ? `${Number(row.day_fraction)} 天`
           : row.work_minutes !== null
             ? `${row.work_minutes / 60} 小时`
-            : '—',
+            : '—'
+        return row.work_type && row.work_type !== 'regular' ? `${workTypeLabels[row.work_type]} · ${quantity}` : quantity
+      },
     },
     { title: '人工成本', dataIndex: 'cost_cents', render: formatMoney },
     { title: '工作内容', dataIndex: 'work_summary', ellipsis: true },
@@ -1247,7 +1303,7 @@ export default function WorkforceWorkspace({
                 title: '施工员 / 工种',
                 render: (_, row) => (
                   <Space orientation="vertical" size={0}>
-                    <strong>{workerName(row.worker_id)}</strong>
+                    <strong><WorkerPayrollLink id={row.worker_id} name={workerName(row.worker_id)} /></strong>
                     <Typography.Text type="secondary">
                       {row.role}
                     </Typography.Text>
@@ -1276,21 +1332,30 @@ export default function WorkforceWorkspace({
                 render: (_, row) =>
                   drafts[row.assignment_id]?.attendance !== 'present' ? (
                     '不计薪'
-                  ) : row.pay_basis === 'daily' ? (
+                  ) : draftPricing(row).pay_basis === 'daily' ? (
                     <Select
                       aria-label={`${workerName(row.worker_id)}的上工量`}
                       style={{ width: 100 }}
-                      value={drafts[row.assignment_id]?.fraction}
-                      options={options({ '1.000': '全天', '0.500': '半天' })}
+                      value={drafts[row.assignment_id]?.workType === 'regular' ? drafts[row.assignment_id]?.fraction : drafts[row.assignment_id]?.workType}
+                      options={dailyQuantityOptions}
                       disabled={
                         mutationDisabled ||
                         !selected.includes(row.assignment_id)
                       }
-                      onChange={(fraction) =>
-                        patchDraft(row.assignment_id, { fraction })
+                      onChange={(value: string) =>
+                        patchDraft(row.assignment_id, { workType: value === 'night_shift' || value === 'business_trip' ? value : 'regular', fraction: value === '0.500' ? value : '1.000' })
                       }
                     />
                   ) : (
+                    <Space orientation="vertical" size={4}>
+                    <Select
+                      aria-label={`${workerName(row.worker_id)}的上工类型`}
+                      style={{ width: 100 }}
+                      value={drafts[row.assignment_id]?.workType ?? 'regular'}
+                      options={options(workTypeLabels)}
+                      disabled={mutationDisabled || !selected.includes(row.assignment_id)}
+                      onChange={(workType: LaborWorkType) => patchDraft(row.assignment_id, { workType, fraction: '1.000' })}
+                    />
                     <InputNumber
                       aria-label={`${workerName(row.worker_id)}的上工小时数`}
                       min={0.25}
@@ -1305,15 +1370,18 @@ export default function WorkforceWorkspace({
                         patchDraft(row.assignment_id, { hours: value ?? 8 })
                       }
                     />
+                    </Space>
                   ),
               },
               {
                 title: '工资计算',
-                render: (_, row) => (
+                render: (_, row) => draftPricing(row).rate_cents == null && drafts[row.assignment_id]?.attendance === 'present' ? (
+                  <Typography.Text type="warning">请先设置{workTypeLabels[drafts[row.assignment_id]?.workType ?? 'regular']}工价</Typography.Text>
+                ) : (
                   <Space orientation="vertical" size={0}>
                     <Typography.Text type="secondary">
-                      {formatMoney(row.rate_cents)} /{' '}
-                      {row.pay_basis === 'daily' ? '日' : '小时'}
+                      {formatMoney(draftPricing(row).rate_cents)} /{' '}
+                      {draftPricing(row).pay_basis === 'daily' ? '日' : '小时'}
                     </Typography.Text>
                     <strong>{formatMoney(draftCost(row))}</strong>
                   </Space>
@@ -1454,10 +1522,10 @@ export default function WorkforceWorkspace({
             (!laborFrom || row.work_date >= laborFrom) &&
             (!laborTo || row.work_date <= laborTo) &&
             (!laborWorker ||
-              assignments.get(row.assignment_id)?.worker_id === laborWorker) &&
+              laborWorkerId(row) === laborWorker) &&
             match(
               row.work_summary,
-              workerName(assignments.get(row.assignment_id)?.worker_id ?? 0),
+              laborWorkerName(row),
             ),
         )}
         expandable={{
@@ -1520,7 +1588,7 @@ export default function WorkforceWorkspace({
             render: (_, row) => (
               <Space orientation="vertical" size={0}>
                 <Typography.Text strong>
-                  {workerName(row.worker_id)}
+                  <WorkerPayrollLink id={row.worker_id} name={workerName(row.worker_id)} />
                 </Typography.Text>
                 <Typography.Text type="secondary">{row.role}</Typography.Text>
               </Space>
@@ -1533,8 +1601,12 @@ export default function WorkforceWorkspace({
           },
           {
             title: '计薪标准',
-            render: (_, row) =>
-              `${formatMoney(row.rate_cents)} / ${row.pay_basis === 'daily' ? '日' : '小时'}`,
+            render: (_, row) => (
+              <Space orientation="vertical" size={0}>
+                <span>普通 {formatMoney(row.rate_cents)} / {row.pay_basis === 'daily' ? '日' : '小时'}</span>
+                <Typography.Text type="secondary">夜班 {row.night_shift_rate_cents == null ? '未设置' : formatMoney(row.night_shift_rate_cents)} · 出差 {row.business_trip_rate_cents == null ? '未设置' : formatMoney(row.business_trip_rate_cents)}</Typography.Text>
+              </Space>
+            ),
           },
           {
             title: '上工历史',
@@ -1694,7 +1766,7 @@ export default function WorkforceWorkspace({
         )}
         columns={[
           { title: '操作记录', width: 210, render: (_, row) => <Space orientation="vertical" size={0}><ActivitySummary summary={row.activity_summary} />{row.worker_id !== undefined && <OperationHistory resourceType="worker" resourceId={row.worker_id} />}</Space> },
-          { title: '姓名', dataIndex: 'name' },
+          { title: '姓名', dataIndex: 'name', render: (_, row) => <WorkerPayrollLink id={row.worker_id} name={row.name} /> },
           { title: '联系电话', dataIndex: 'phone' },
           { title: '备注', dataIndex: 'notes' },
           {

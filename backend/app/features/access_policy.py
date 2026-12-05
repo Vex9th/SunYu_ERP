@@ -271,6 +271,11 @@ for resource, prefix, actions in (
     for action, names in actions.items():
         _routes(prefix + "." + action, resource, names)
 _routes("procurement.lines.view", None, "get_procurement_options")
+_routes("procurement.lines.export", "procurement_list", "export_procurement_lists")
+_routes("payroll.view", None, "list_payroll_workers get_payroll_worker list_payroll_entries list_payroll_payments")
+_routes("payroll.pay", "payroll_payment", "preview_payroll_payment create_payroll_payment")
+_routes("payroll.initialize", "payroll_payment", "create_payroll_opening")
+_routes("payroll.reverse", "payroll_payment", "void_payroll_payment")
 _routes(
     "inventory.shared.manage",
     "inventory_item",
@@ -342,6 +347,12 @@ def resource_project_ids(connection, resource_type, resource_id):
                 (resource_id,),
             )
         )
+    if resource_type == "payroll_payment":
+        projects = tuple(r[0] for r in connection.execute(
+            "SELECT project_id FROM payroll_payment_projects WHERE payment_id=?", (resource_id,),
+        ))
+        # 无项目的零元期初不能当成全局可见资源，历史入口须按无授权范围处理。
+        return projects or None
     if "project_id" in row.keys():  # noqa: SIM118 - sqlite3.Row membership tests values
         return (row["project_id"],) if row["project_id"] is not None else ()
     if resource_type in _PARENT:
@@ -581,9 +592,10 @@ def authorize_request(connection, request, policy, payload):
     for key, value in request.path_params.items():
         resource = _PATH_RESOURCES.get(key)
         # Shared parameter names use the route's actual resource.
-        if key in {"receipt_id", "invoice_id"} and policy.resource in {
+        if key in {"receipt_id", "invoice_id", "payment_id"} and policy.resource in {
             "customer_receipt",
             "project_invoice",
+            "payroll_payment",
         }:
             resource = policy.resource
         if resource:
@@ -636,6 +648,8 @@ def _authorize_sensitive_input(principal, value, module):
                 require_permission(principal, "sensitive.procurement_prices")
             if module.startswith(("workforce.", "dispatches.")) and key in {
                 "rate_cents",
+                "night_shift_rate_cents",
+                "business_trip_rate_cents",
                 "pay_basis",
             }:
                 require_permission(principal, "sensitive.salary_costs")
@@ -692,6 +706,8 @@ _PRICE_FIELDS = {
 }
 _SALARY_FIELDS = {
     "rate_cents",
+    "night_shift_rate_cents",
+    "business_trip_rate_cents",
     "cost_cents",
     "labor_cost_cents",
     "labor_total_cents",

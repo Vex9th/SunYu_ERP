@@ -15,6 +15,13 @@ export interface ProcurementImportError {
   message: string
 }
 
+export interface ProcurementImportList {
+  group_key: string
+  name: string
+  notes: string | null
+  rows: ProcurementLineInput[]
+}
+
 export interface ProcurementImportPreviewDto {
   id: number
   project_code: string
@@ -24,6 +31,8 @@ export interface ProcurementImportPreviewDto {
   revision: Revision
   expires_at: ISODateTime
   confirmed_list_id: number | null
+  confirmed_list_ids?: number[]
+  lists?: ProcurementImportList[]
   rows: ProcurementLineInput[]
   errors: ProcurementImportError[]
   created_at: ISODateTime
@@ -31,13 +40,14 @@ export interface ProcurementImportPreviewDto {
 }
 
 export interface ProcurementImportConfirmInput {
-  list_name: string
+  list_name?: string
   expected_revision: Revision
 }
 
 export interface ProcurementImportConfirmDto {
   import: ProcurementImportPreviewDto
   procurement_list: ProcurementListDetailDto
+  procurement_lists?: ProcurementListDetailDto[]
 }
 
 export interface PurchaseOrderUpdateInput extends PurchaseOrderInput {

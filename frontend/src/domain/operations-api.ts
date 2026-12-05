@@ -19,6 +19,7 @@ import type {
   AttendanceStatus,
   CrewAssignmentStatus,
   LaborEntryStatus,
+  LaborWorkType,
   WorkerPayBasis,
   WorkerStatus,
 } from './workforce'
@@ -365,6 +366,8 @@ export interface CrewAssignmentInput {
   scheduled_end_on: ISODate | null
   pay_basis: WorkerPayBasis
   rate_cents: MoneyCents
+  night_shift_rate_cents?: MoneyCents | null
+  business_trip_rate_cents?: MoneyCents | null
   notes: string | null
 }
 
@@ -384,6 +387,7 @@ export interface CrewAssignmentDto extends CrewAssignmentInput, ActivityTracked 
 }
 
 export interface LaborEntryDto extends ActivityTracked {
+  work_type?: LaborWorkType
   id: number
   project_code: string
   assignment_id: number
@@ -408,6 +412,7 @@ export interface LaborEntryDto extends ActivityTracked {
 export interface LaborBatchInput {
   work_date: ISODate
   entries: Array<{
+    work_type?: LaborWorkType
     assignment_id: number
     attendance_status: AttendanceStatus
     day_fraction: DecimalString | null

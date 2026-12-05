@@ -6,6 +6,7 @@ import type {
   AttendanceStatus,
   CrewAssignmentStatus,
   DemoLaborEntryViewModel,
+  LaborWorkType,
   DemoMaterialAdvanceViewModel,
   DemoWorkerViewModel,
   WorkerPayBasis,
@@ -13,6 +14,7 @@ import type {
   WorkforcePreviewSection,
 } from '../../domain/workforce'
 import { localISODate } from '../../domain/dates'
+import { effectiveLaborPricing, proratedLaborCost } from '../../domain/labor'
 import { formatMoney, yuanToCents } from '../../domain/formatters'
 import {
   createHttpWorkforceWorkspaceRepository,
@@ -31,6 +33,7 @@ const emit = defineEmits<{ changed: [] }>()
 
 interface LaborDraft {
   attendanceStatus: AttendanceStatus
+  workType: LaborWorkType
   dayFraction: '1.000' | '0.500'
   hours: number
   workSummary: string
@@ -95,6 +98,7 @@ let confirmationOpen = false
 const workerForm = reactive({ name: '', phone: '', notes: '' })
 const assignmentForm = reactive({
   workerId: 0, role: '', startOn: '', endOn: '', payBasis: 'daily' as WorkerPayBasis, rateYuan: '', notes: '',
+  nightRateYuan: '', tripRateYuan: '',
 })
 const reportForm = reactive({ workDate: localISODate(), location: '', weather: '', workSummary: '', blockers: '', nextPlan: '', notes: '' })
 const advanceForm = reactive({
@@ -111,6 +115,8 @@ const laborEditForm = reactive({
   workDate: localISODate(),
   attendanceStatus: 'present' as AttendanceStatus,
   dayFraction: '1.000',
+  workType: 'regular' as LaborWorkType,
+  rateYuan: '',
   hours: 8,
   workSummary: '',
   notes: '',
@@ -128,6 +134,7 @@ const attendanceLabels: Record<AttendanceStatus, string> = {
   leave: '请假',
 }
 const payBasisLabels: Record<WorkerPayBasis, string> = { daily: '日薪', hourly: '时薪' }
+const workTypeLabels: Record<LaborWorkType, string> = { regular: '普通', night_shift: '夜班', business_trip: '出差' }
 const assignmentStatusLabels = { planned: '已计划', active: '进行中', completed: '已完成', cancelled: '已取消' } as const
 
 const workerNames = computed(() => new Map(
@@ -179,6 +186,25 @@ const currentLaborEntries = computed(() => model.value?.labor_entries.filter(
 const selectedLaborEntry = computed(() => model.value?.labor_entries.find(
   (entry) => entry.entry_id === selectedLaborEntryId.value,
 ) ?? null)
+const laborEditPricing = computed(() => {
+  const assignment = model.value?.crew_assignments.find(item => item.assignment_id === laborEditForm.assignmentId)
+  return assignment ? effectiveLaborPricing(assignment, laborEditForm.workType, selectedLaborEntry.value ?? undefined) : null
+})
+watch([() => laborEditForm.assignmentId, () => laborEditForm.workType], () => {
+  if (!laborEditVisible.value) return
+  const rate = laborEditPricing.value?.rate_cents
+  laborEditForm.rateYuan = rate == null ? '' : (rate / 100).toFixed(2)
+}, { flush: 'sync' })
+const laborEditPreview = computed(() => {
+  if (laborEditForm.attendanceStatus !== 'present') return formatMoney(0)
+  try {
+    const rate = yuanToCents(laborEditForm.rateYuan)
+    const hourly = laborEditPricing.value?.pay_basis === 'hourly'
+    const quantity = hourly ? Math.round(laborEditForm.hours * 60)
+      : laborEditForm.workType === 'regular' ? Math.round(Number(laborEditForm.dayFraction) * 1000) : 1000
+    return formatMoney(proratedLaborCost(rate, quantity, hourly ? 60 : 1000))
+  } catch { return '请填写本条工价' }
+})
 const laborReplacementIdentityLocked = computed(() => (
   selectedLaborEntry.value !== null && selectedLaborEntry.value.replaces_entry_id !== null
 ))
@@ -308,6 +334,8 @@ function advanceStatusLabel(advance: DemoMaterialAdvanceViewModel): string {
 }
 
 function laborMeasure(entry: WorkforceDemoViewModel['labor_entries'][number]): string {
+  if (entry.attendance_status !== 'present') return '不计薪'
+  if (entry.work_type && entry.work_type !== 'regular') return `${workTypeLabels[entry.work_type]} · ${entry.work_minutes == null ? '1 天' : `${formatHours(entry.work_minutes)} 小时`}`
   if (entry.day_fraction === '1.000') return '全天'
   if (entry.day_fraction === '0.500') return '半天'
   if (entry.work_minutes !== null) return `${formatHours(entry.work_minutes)} 小时`
@@ -350,6 +378,7 @@ function initializeDrafts(workforce: WorkforceDemoViewModel): void {
     if (entry && isSelectable) selected.push(assignment.assignment_id)
     return [assignment.assignment_id, {
       attendanceStatus: entry?.attendance_status ?? 'present',
+      workType: entry?.work_type ?? 'regular',
       dayFraction: entry?.day_fraction === '0.500' ? '0.500' : '1.000',
       hours: entry?.work_minutes === null || entry?.work_minutes === undefined
         ? 8
@@ -361,25 +390,39 @@ function initializeDrafts(workforce: WorkforceDemoViewModel): void {
   batchWorkSummary.value = ''
 }
 
-function draftCostCents(assignmentId: number): number {
+function draftPricing(assignmentId: number) {
   const assignment = model.value?.crew_assignments.find((item) => item.assignment_id === assignmentId)
+  return assignment ? effectiveLaborPricing(assignment, drafts.value[assignmentId]?.workType ?? 'regular', currentEntryForAssignment(assignmentId) ?? undefined) : null
+}
+
+function setDailyQuantity(assignmentId: number, value: string): void {
   const draft = drafts.value[assignmentId]
-  if (!assignment || !draft || draft.attendanceStatus !== 'present') return 0
-  if (assignment.pay_basis === 'daily') {
-    return draft.dayFraction === '1.000' ? assignment.rate_cents : Math.round(assignment.rate_cents / 2)
+  if (!draft) return
+  draft.workType = value === 'night_shift' || value === 'business_trip' ? value : 'regular'
+  draft.dayFraction = value === '0.500' ? value : '1.000'
+}
+
+function draftCostCents(assignmentId: number): number | null {
+  const salary = draftPricing(assignmentId)
+  const draft = drafts.value[assignmentId]
+  if (!salary || !draft || draft.attendanceStatus !== 'present') return 0
+  if (salary.rate_cents == null) return null
+  if (salary.pay_basis === 'daily') {
+    return proratedLaborCost(salary.rate_cents, draft.workType === 'regular' ? Math.round(Number(draft.dayFraction) * 1000) : 1000, 1000)
   }
-  return Math.round(assignment.rate_cents * draft.hours)
+  return proratedLaborCost(salary.rate_cents, Math.round(draft.hours * 60), 60)
 }
 
 function draftCostFormula(assignmentId: number): string {
-  const assignment = model.value?.crew_assignments.find((item) => item.assignment_id === assignmentId)
+  const salary = draftPricing(assignmentId)
   const draft = drafts.value[assignmentId]
-  if (!assignment || !draft) return '—'
+  if (!salary || !draft) return '—'
   if (draft.attendanceStatus !== 'present') return `不计薪 = ${formatMoney(0)}`
-  const measure = assignment.pay_basis === 'daily'
-    ? (draft.dayFraction === '1.000' ? '全天' : '半天')
+  if (salary.rate_cents == null) return `请先设置${workTypeLabels[draft.workType]}工价`
+  const measure = salary.pay_basis === 'daily'
+    ? draft.workType === 'regular' ? (draft.dayFraction === '1.000' ? '全天' : '半天') : `${workTypeLabels[draft.workType]} 1 天`
     : `${draft.hours} 小时`
-  return `${formatMoney(assignment.rate_cents)} × ${measure} = ${formatMoney(draftCostCents(assignmentId))}`
+  return `${formatMoney(salary.rate_cents)} × ${measure} = ${formatMoney(draftCostCents(assignmentId))}`
 }
 
 function selectAllAssignments(): void {
@@ -433,13 +476,16 @@ async function saveTodayLabor(): Promise<void> {
         const assignment = assignments.get(assignmentId)
         const draft = drafts.value[assignmentId]
         if (!assignment || !draft) throw new Error('项目排单不存在')
+        const salary = draftPricing(assignmentId)!
+        if (draft.attendanceStatus === 'present' && salary.rate_cents == null) throw new Error(`未设置${workTypeLabels[draft.workType]}工价，请先在项目安排中设置`)
         return {
           assignment_id: assignmentId,
           attendance_status: draft.attendanceStatus,
-          day_fraction: draft.attendanceStatus === 'present' && assignment.pay_basis === 'daily'
-            ? draft.dayFraction
+          work_type: draft.workType,
+          day_fraction: draft.attendanceStatus === 'present' && salary.pay_basis === 'daily'
+            ? draft.workType === 'regular' ? draft.dayFraction : '1.000'
             : null,
-          work_minutes: draft.attendanceStatus === 'present' && assignment.pay_basis === 'hourly'
+          work_minutes: draft.attendanceStatus === 'present' && salary.pay_basis === 'hourly'
             ? Math.round(draft.hours * 60)
             : null,
           work_summary: draft.workSummary,
@@ -548,7 +594,7 @@ function openAssignment(): void {
   if (!prepareDialog()) return
   editingAssignmentId.value = null
   const today = localISODate()
-  Object.assign(assignmentForm, { workerId: model.value?.workers.find((item) => item.status === 'active')?.worker_id ?? 0, role: '', startOn: today, endOn: today, payBasis: 'daily', rateYuan: '', notes: '' })
+  Object.assign(assignmentForm, { workerId: model.value?.workers.find((item) => item.status === 'active')?.worker_id ?? 0, role: '', startOn: today, endOn: today, payBasis: 'daily', rateYuan: '', nightRateYuan: '', tripRateYuan: '', notes: '' })
   markDataEntryPristine('assignment')
   assignmentDialogVisible.value = true
 }
@@ -559,6 +605,8 @@ function saveAssignment(): Promise<void> {
       worker_id: assignmentForm.workerId, role: assignmentForm.role,
       scheduled_start_on: assignmentForm.startOn, scheduled_end_on: assignmentForm.endOn,
       pay_basis: assignmentForm.payBasis, rate_cents: yuanToCents(assignmentForm.rateYuan), notes: optionalText(assignmentForm.notes),
+      night_shift_rate_cents: assignmentForm.nightRateYuan.trim() ? yuanToCents(assignmentForm.nightRateYuan) : null,
+      business_trip_rate_cents: assignmentForm.tripRateYuan.trim() ? yuanToCents(assignmentForm.tripRateYuan) : null,
     }
     if (editingAssignmentId.value === null) {
       await activeRepository().assignWorker(props.projectCode, input)
@@ -578,6 +626,8 @@ function openAssignmentEdit(assignment: WorkforceDemoViewModel['crew_assignments
     endOn: assignment.scheduled_end_on,
     payBasis: assignment.pay_basis,
     rateYuan: (assignment.rate_cents / 100).toFixed(2),
+    nightRateYuan: assignment.night_shift_rate_cents == null ? '' : (assignment.night_shift_rate_cents / 100).toFixed(2),
+    tripRateYuan: assignment.business_trip_rate_cents == null ? '' : (assignment.business_trip_rate_cents / 100).toFixed(2),
     notes: assignment.notes ?? '',
   })
   markDataEntryPristine('assignment')
@@ -757,6 +807,8 @@ function openLaborEdit(entry: DemoLaborEntryViewModel): void {
     workDate: entry.work_date,
     attendanceStatus: entry.attendance_status,
     dayFraction: entry.day_fraction ?? '1.000',
+    workType: entry.work_type ?? 'regular',
+    rateYuan: entry.rate_cents == null ? '' : (entry.rate_cents / 100).toFixed(2),
     hours: entry.work_minutes === null ? 8 : Number((entry.work_minutes / 60).toFixed(2)),
     workSummary: entry.work_summary ?? '',
     notes: entry.notes ?? '',
@@ -781,10 +833,12 @@ function saveLaborEdit(): Promise<void> {
       assignment_id: laborEditForm.assignmentId,
       work_date: laborEditForm.workDate,
       attendance_status: laborEditForm.attendanceStatus,
-      day_fraction: isPresent && assignment.pay_basis === 'daily'
-        ? laborEditForm.dayFraction
+      work_type: laborEditForm.workType,
+      ...(isPresent ? { rate_cents: yuanToCents(laborEditForm.rateYuan) } : {}),
+      day_fraction: isPresent && laborEditPricing.value?.pay_basis === 'daily'
+        ? laborEditForm.workType === 'regular' ? laborEditForm.dayFraction : '1.000'
         : null,
-      work_minutes: isPresent && assignment.pay_basis === 'hourly'
+      work_minutes: isPresent && laborEditPricing.value?.pay_basis === 'hourly'
         ? Math.round(laborEditForm.hours * 60)
         : null,
       work_summary: optionalText(laborEditForm.workSummary),
@@ -1184,16 +1238,22 @@ watch(() => advanceForm.spentOn, () => {
             <el-option v-for="(label, value) in attendanceLabels" :key="value" :label="label" :value="value" />
           </el-select>
           <el-select
-            v-if="drafts[assignment.assignment_id].attendanceStatus === 'present' && assignment.pay_basis === 'daily'"
-            v-model="drafts[assignment.assignment_id].dayFraction"
+            v-if="drafts[assignment.assignment_id].attendanceStatus === 'present' && draftPricing(assignment.assignment_id)?.pay_basis === 'daily'"
+            :model-value="drafts[assignment.assignment_id].workType === 'regular' ? drafts[assignment.assignment_id].dayFraction : drafts[assignment.assignment_id].workType"
+            @update:model-value="setDailyQuantity(assignment.assignment_id, $event)"
             :aria-label="`${workerNames.get(assignment.worker_id)}的日薪上工量`"
             :disabled="!selectedAssignmentIds.includes(assignment.assignment_id)"
           >
             <el-option label="全天" value="1.000" />
             <el-option label="半天" value="0.500" />
+            <el-option label="夜班" value="night_shift" />
+            <el-option label="出差" value="business_trip" />
           </el-select>
+          <div v-else-if="drafts[assignment.assignment_id].attendanceStatus === 'present'">
+            <el-select v-model="drafts[assignment.assignment_id].workType" :aria-label="`${workerNames.get(assignment.worker_id)}的上工类型`" :disabled="!selectedAssignmentIds.includes(assignment.assignment_id)">
+              <el-option v-for="(label, value) in workTypeLabels" :key="value" :label="label" :value="value" />
+            </el-select>
           <el-input-number
-            v-else-if="drafts[assignment.assignment_id].attendanceStatus === 'present'"
             v-model="drafts[assignment.assignment_id].hours"
             :min="0.25"
             :max="24"
@@ -1203,9 +1263,10 @@ watch(() => advanceForm.spentOn, () => {
             :aria-label="`${workerNames.get(assignment.worker_id)}的时薪小时数`"
             :disabled="!selectedAssignmentIds.includes(assignment.assignment_id)"
           />
+          </div>
           <el-text v-else type="info">不计上工量</el-text>
           <div class="pay-cell">
-            <el-tag size="small" effect="plain">{{ payBasisLabels[assignment.pay_basis] }}</el-tag>
+            <el-tag size="small" effect="plain">{{ payBasisLabels[draftPricing(assignment.assignment_id)?.pay_basis ?? assignment.pay_basis] }}</el-tag>
             <strong>{{ draftCostFormula(assignment.assignment_id) }}</strong>
           </div>
           <el-input
@@ -1240,7 +1301,7 @@ watch(() => advanceForm.spentOn, () => {
         <div class="table-scroll">
           <el-table :data="model.labor_entries" row-key="entry_id" size="small">
             <el-table-column prop="work_date" label="日期" min-width="108" />
-            <el-table-column label="施工员" min-width="100"><template #default="scope">{{ assignmentWorkers.get(scope.row.assignment_id) }}</template></el-table-column>
+            <el-table-column label="施工员" min-width="100"><template #default="scope">{{ scope.row.worker_name ?? (scope.row.worker_id != null ? workerNames.get(scope.row.worker_id) : assignmentWorkers.get(scope.row.assignment_id)) }}</template></el-table-column>
             <el-table-column label="状态" min-width="76"><template #default="scope">{{ attendanceLabels[scope.row.attendance_status as AttendanceStatus] }}</template></el-table-column>
             <el-table-column label="上工量" min-width="90"><template #default="scope">{{ laborMeasure(scope.row) }}</template></el-table-column>
             <el-table-column label="人工成本" min-width="110"><template #default="scope"><strong>{{ formatMoney(scope.row.cost_cents) }}</strong></template></el-table-column>
@@ -1422,8 +1483,11 @@ watch(() => advanceForm.spentOn, () => {
           <el-col :xs="24" :sm="12"><el-form-item data-testid="labor-edit-date" label="上工日期" required><el-date-picker v-model="laborEditForm.workDate" :disabled="laborReplacementIdentityLocked" type="date" value-format="YYYY-MM-DD" :clearable="false" style="width:100%" /></el-form-item></el-col>
         </el-row>
         <el-form-item label="到场状态"><el-select v-model="laborEditForm.attendanceStatus" style="width:100%"><el-option v-for="(label, value) in attendanceLabels" :key="value" :label="label" :value="value" /></el-select></el-form-item>
-        <el-form-item v-if="laborEditForm.attendanceStatus === 'present' && model?.crew_assignments.find((item) => item.assignment_id === laborEditForm.assignmentId)?.pay_basis === 'daily'" label="上工量"><el-select v-model="laborEditForm.dayFraction" style="width:100%"><el-option label="全天" value="1.000" /><el-option label="半天" value="0.500" /></el-select></el-form-item>
-        <el-form-item v-else-if="laborEditForm.attendanceStatus === 'present'" label="小时数"><el-input-number v-model="laborEditForm.hours" :min="0.02" :max="24" :step="0.5" :precision="2" controls-position="right" /></el-form-item>
+        <el-form-item v-if="laborEditForm.attendanceStatus === 'present'" label="上工类型"><el-select v-model="laborEditForm.workType" data-testid="labor-edit-work-type" style="width:100%"><el-option v-for="(label, value) in workTypeLabels" :key="value" :label="label" :value="value" /></el-select></el-form-item>
+        <el-form-item v-if="laborEditForm.attendanceStatus === 'present' && laborEditPricing?.pay_basis === 'daily' && laborEditForm.workType === 'regular'" label="上工量"><el-select v-model="laborEditForm.dayFraction" style="width:100%"><el-option label="全天" value="1.000" /><el-option label="半天" value="0.500" /></el-select></el-form-item>
+        <el-form-item v-if="laborEditForm.attendanceStatus === 'present' && laborEditPricing?.pay_basis === 'hourly'" label="小时数"><el-input-number v-model="laborEditForm.hours" :min="0.02" :max="24" :step="0.5" :precision="2" controls-position="right" /></el-form-item>
+        <el-form-item v-if="laborEditForm.attendanceStatus === 'present'" data-testid="labor-edit-rate" :label="`本条工价（元 / ${laborEditPricing?.pay_basis === 'hourly' ? '小时' : '日'}）`" required><el-input v-model="laborEditForm.rateYuan" inputmode="decimal" placeholder="0.00" /></el-form-item>
+        <el-alert :title="`原保存金额 ${formatMoney(selectedLaborEntry?.cost_cents ?? 0)}；更正费用预览：${laborEditPreview}`" :description="laborEditForm.attendanceStatus === 'present' ? '保存后仅更正本条记录，不影响安排和其他历史。夜班 / 出差为独立工价，日薪按 1 天计算。' : '缺勤 / 请假不计薪，不修改原工价。'" type="info" :closable="false" />
         <el-form-item data-testid="labor-edit-summary" label="工作内容"><el-input v-model="laborEditForm.workSummary" type="textarea" /></el-form-item>
         <el-form-item label="备注"><el-input v-model="laborEditForm.notes" type="textarea" /></el-form-item>
         <div class="dialog-actions">
@@ -1519,6 +1583,8 @@ watch(() => advanceForm.spentOn, () => {
         <el-form-item data-testid="assignment-role" label="岗位" required><el-input v-model="assignmentForm.role" /></el-form-item>
         <el-row :gutter="12"><el-col :xs="24" :sm="12"><el-form-item data-testid="assignment-start-date" label="开始日期" required><el-date-picker v-model="assignmentForm.startOn" type="date" value-format="YYYY-MM-DD" :clearable="false" style="width:100%" /></el-form-item></el-col><el-col :xs="24" :sm="12"><el-form-item data-testid="assignment-end-date" label="结束日期" required><el-date-picker v-model="assignmentForm.endOn" type="date" value-format="YYYY-MM-DD" :clearable="false" style="width:100%" /></el-form-item></el-col></el-row>
         <el-row :gutter="12"><el-col :xs="24" :sm="12"><el-form-item label="计薪方式"><el-select v-model="assignmentForm.payBasis" style="width:100%"><el-option value="daily" label="日薪" /><el-option value="hourly" label="时薪" /></el-select></el-form-item></el-col><el-col :xs="24" :sm="12"><el-form-item :label="`${assignmentForm.payBasis === 'daily' ? '日薪' : '时薪'}（元）`"><el-input v-model="assignmentForm.rateYuan" inputmode="decimal" placeholder="0.00" /></el-form-item></el-col></el-row>
+        <el-row :gutter="12"><el-col :xs="24" :sm="12"><el-form-item label="夜班工价"><el-input v-model="assignmentForm.nightRateYuan" inputmode="decimal" placeholder="未设置" /></el-form-item></el-col><el-col :xs="24" :sm="12"><el-form-item label="出差工价"><el-input v-model="assignmentForm.tripRateYuan" inputmode="decimal" placeholder="未设置" /></el-form-item></el-col></el-row>
+        <el-text type="info">独立计价，单位随日薪 / 时薪。空白表示未设置，0 表示零元；修改不影响已保存的上工记录。</el-text>
         <el-form-item label="备注"><el-input v-model="assignmentForm.notes" type="textarea" /></el-form-item>
         <div class="dialog-actions">
           <el-button data-testid="assignment-cancel" :disabled="formBusy" @click="cancelDataEntry('assignment', () => { assignmentDialogVisible = false })">取消</el-button>

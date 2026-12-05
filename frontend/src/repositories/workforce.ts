@@ -1,3 +1,4 @@
+import { effectiveLaborPricing, proratedLaborCost } from '../domain/labor'
 import type {
   AcceptanceInput,
   AcceptanceCompletionInput,
@@ -21,6 +22,7 @@ import type {
   LaborEntryBatchInput,
   LaborEntryBatchItemInput,
   LaborEntryUpdateInput,
+  LaborWorkType,
   MaterialAdvanceInput,
   MaterialAdvanceReimbursementInput,
   SiteDailyReportInput,
@@ -141,17 +143,17 @@ export class MockWorkforceRepository implements WorkforceRepository {
       if (workerIds.has(assignment.worker_id)) throw new Error('同一施工员不能重复提交')
       workerIds.add(assignment.worker_id)
       const previous = workspace.labor_entries.find(
-        (item) => item.status === 'active' && item.assignment_id === entry.assignment_id
-          && item.work_date === input.work_date,
+        (item) => item.status === 'active' && item.work_date === input.work_date
+          && workspace.crew_assignments.some(a => a.assignment_id === item.assignment_id && a.worker_id === assignment.worker_id),
       )
       return {
         assignment,
         entry,
-        costCents: laborCost(historicalAssignment(assignment, previous), entry),
+        pricing: laborValues(assignment, entry, previous),
       }
     })
 
-    const saved = validated.map(({ assignment, entry, costCents }) => {
+    const saved = validated.map(({ assignment, entry, pricing }) => {
       const existing = workspace.labor_entries.find(
         (candidate) => candidate.status === 'active' && candidate.work_date === input.work_date
           && workspace.crew_assignments.some(
@@ -176,9 +178,7 @@ export class MockWorkforceRepository implements WorkforceRepository {
         work_minutes: entry.work_minutes,
         work_summary: normalizedOptionalText(entry.work_summary),
         notes: normalizedOptionalText(entry.notes),
-        pay_basis: existing?.assignment_id === entry.assignment_id ? existing.pay_basis ?? assignment.pay_basis : assignment.pay_basis,
-        rate_cents: existing?.assignment_id === entry.assignment_id ? existing.rate_cents ?? assignment.rate_cents : assignment.rate_cents,
-        cost_cents: costCents,
+        ...pricing,
         status: 'active',
         void_reason: null,
       }
@@ -240,6 +240,9 @@ export class MockWorkforceRepository implements WorkforceRepository {
     }
     if (input.scheduled_end_on < input.scheduled_start_on) throw new Error('结束日期不能早于开始日期')
     if (!Number.isSafeInteger(input.rate_cents) || input.rate_cents < 0) throw new Error('计薪金额不正确')
+    for (const rate of [input.night_shift_rate_cents, input.business_trip_rate_cents]) {
+      if (rate != null && (!Number.isSafeInteger(rate) || rate < 0)) throw new Error('夜班或出差工价不正确')
+    }
     const assignment: DemoCrewAssignmentViewModel = {
       assignment_id: this.nextAssignmentId++,
       worker_id: input.worker_id,
@@ -248,6 +251,8 @@ export class MockWorkforceRepository implements WorkforceRepository {
       scheduled_end_on: input.scheduled_end_on,
       pay_basis: input.pay_basis,
       rate_cents: input.rate_cents,
+      night_shift_rate_cents: input.night_shift_rate_cents ?? null,
+      business_trip_rate_cents: input.business_trip_rate_cents ?? null,
       notes: normalizedOptionalText(input.notes),
       status: 'planned',
     }
@@ -274,6 +279,9 @@ export class MockWorkforceRepository implements WorkforceRepository {
     }
     if (input.scheduled_end_on < input.scheduled_start_on) throw new Error('结束日期不能早于开始日期')
     if (!Number.isSafeInteger(input.rate_cents) || input.rate_cents < 0) throw new Error('计薪金额不正确')
+    for (const rate of [input.night_shift_rate_cents, input.business_trip_rate_cents]) {
+      if (rate != null && (!Number.isSafeInteger(rate) || rate < 0)) throw new Error('夜班或出差工价不正确')
+    }
     Object.assign(assignment, clone(input), {
       role: input.role.trim(),
       notes: normalizedOptionalText(input.notes),
@@ -311,9 +319,7 @@ export class MockWorkforceRepository implements WorkforceRepository {
       ...clone(input),
       work_summary: normalizedOptionalText(input.work_summary),
       notes: normalizedOptionalText(input.notes),
-      pay_basis: entry.assignment_id === input.assignment_id ? entry.pay_basis ?? assignment.pay_basis : assignment.pay_basis,
-      rate_cents: entry.assignment_id === input.assignment_id ? entry.rate_cents ?? assignment.rate_cents : assignment.rate_cents,
-      cost_cents: laborCost(historicalAssignment(assignment, entry), input),
+      ...laborValues(assignment, input, entry),
       status: 'active' as const,
       void_reason: null,
     })
@@ -811,43 +817,41 @@ function materialAdvanceStatus(advance: DemoMaterialAdvanceViewModel): DemoMater
   return reimbursed === total ? 'reimbursed' : 'partial'
 }
 
-function historicalAssignment(
+function laborValues(
   assignment: DemoCrewAssignmentViewModel,
-  entry?: DemoLaborEntryViewModel,
-): DemoCrewAssignmentViewModel {
-  if (!entry || assignment.assignment_id !== entry.assignment_id) return assignment
-  return {
-    ...assignment,
-    pay_basis: entry.pay_basis ?? assignment.pay_basis,
-    rate_cents: entry.rate_cents ?? assignment.rate_cents,
-  }
-}
-
-function laborCost(
-  assignment: DemoCrewAssignmentViewModel,
-  entry: LaborEntryBatchItemInput,
-): number {
+  entry: LaborEntryBatchItemInput & { rate_cents?: number },
+  previous?: DemoLaborEntryViewModel,
+): { work_type: LaborWorkType; pay_basis: DemoCrewAssignmentViewModel['pay_basis']; rate_cents: number; cost_cents: number } {
+  let work_type = entry.work_type ?? previous?.work_type ?? 'regular'
+  if (!['regular', 'night_shift', 'business_trip'].includes(work_type)) throw new Error('上工类型不正确')
   if (entry.attendance_status !== 'present') {
-    if (entry.day_fraction !== null || entry.work_minutes !== null) {
-      throw new Error('缺勤或请假不能填写计薪量')
-    }
-    return 0
+    work_type = previous?.assignment_id === assignment.assignment_id ? previous.work_type ?? 'regular' : 'regular'
   }
-
-  if (assignment.pay_basis === 'daily') {
-    if (entry.day_fraction !== '1.000' && entry.day_fraction !== '0.500') {
-      throw new Error('日薪上工只能选择全天或半天')
-    }
+  const selected = effectiveLaborPricing(assignment, work_type, previous)
+  const rate = entry.rate_cents !== undefined ? entry.rate_cents : selected.rate_cents
+  if (rate == null) throw new Error('请先设置对应的夜班或出差工价')
+  if (!Number.isSafeInteger(rate) || rate < 0) throw new Error('计薪金额不正确')
+  let numerator = 0
+  let divisor = 1
+  if (entry.attendance_status !== 'present') {
+    if (entry.day_fraction !== null || entry.work_minutes !== null) throw new Error('缺勤或请假不能填写计薪量')
+  } else if (selected.pay_basis === 'daily') {
+    if (entry.day_fraction !== '1.000' && entry.day_fraction !== '0.500') throw new Error('日薪上工只能选择全天或半天')
+    if (work_type !== 'regular' && entry.day_fraction !== '1.000') throw new Error('夜班与出差按一个完整工作日计薪')
     if (entry.work_minutes !== null) throw new Error('日薪上工不能填写分钟')
-    return entry.day_fraction === '1.000' ? assignment.rate_cents : Math.round(assignment.rate_cents / 2)
+    numerator = entry.day_fraction === '1.000' ? 1000 : 500
+    divisor = 1000
+  } else {
+    if (entry.day_fraction !== null) throw new Error('时薪上工不能填写工作日')
+    if (!Number.isInteger(entry.work_minutes) || entry.work_minutes === null || entry.work_minutes < 1 || entry.work_minutes > 1440) {
+      throw new Error('时薪上工分钟必须在 1 到 1440 之间')
+    }
+    numerator = entry.work_minutes
+    divisor = 60
   }
-
-  if (entry.day_fraction !== null) throw new Error('时薪上工不能填写工作日')
-  if (!Number.isInteger(entry.work_minutes) || entry.work_minutes === null
-    || entry.work_minutes < 1 || entry.work_minutes > 1440) {
-    throw new Error('时薪上工分钟必须在 1 到 1440 之间')
-  }
-  return Math.round(assignment.rate_cents * entry.work_minutes / 60)
+  const cost_cents = proratedLaborCost(rate, numerator, divisor)
+  if (cost_cents === null) throw new Error('计算金额超出支持范围')
+  return { work_type, pay_basis: selected.pay_basis, rate_cents: rate, cost_cents }
 }
 
 function validateInvoiceInput(input: InvoiceInput): void {

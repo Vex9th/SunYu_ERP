@@ -67,6 +67,8 @@ _WORKER_STATUSES = frozenset({"active", "inactive", "all"})
 _ASSIGNMENT_STATUSES = frozenset({"planned", "active", "completed", "cancelled", "all"})
 _ATTENDANCE_STATUSES = frozenset({"present", "absent", "leave"})
 _PAY_BASES = frozenset({"daily", "hourly"})
+_SPECIAL_RATE_FIELDS = ("night_shift_rate_cents", "business_trip_rate_cents")
+_WORK_TYPES = frozenset({"regular", "night_shift", "business_trip"})
 _ASSIGNMENT_TRANSITIONS = {
     "planned": frozenset({"active", "completed", "cancelled"}),
     "active": frozenset({"completed", "cancelled"}),
@@ -333,7 +335,10 @@ def create_workforce_router(
         connection: sqlite3.Connection = connection_dependency,
     ) -> dict[str, object]:
         raw = await _read_json_object(
-            request, _ASSIGNMENT_FIELDS, "INVALID_ASSIGNMENT_PAYLOAD"
+            request,
+            _ASSIGNMENT_FIELDS,
+            "INVALID_ASSIGNMENT_PAYLOAD",
+            optional_fields=_SPECIAL_RATE_FIELDS,
         )
         payload = _normalize_assignment_payload(raw)
         key = _read_idempotency_key(request)
@@ -355,8 +360,9 @@ def create_workforce_router(
                 INSERT INTO crew_assignments
                     (project_id, worker_id, role, scheduled_start_on,
                      scheduled_end_on, pay_basis, rate_cents, notes,
+                     night_shift_rate_cents, business_trip_rate_cents,
                      created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     project["id"],
@@ -367,6 +373,8 @@ def create_workforce_router(
                     payload["pay_basis"],
                     payload["rate_cents"],
                     payload["notes"],
+                    payload.get("night_shift_rate_cents"),
+                    payload.get("business_trip_rate_cents"),
                     timestamp,
                     timestamp,
                 ),
@@ -389,7 +397,12 @@ def create_workforce_router(
     ) -> dict[str, object]:
         identifier = _parse_identifier(assignment_id)
         fields = (*_ASSIGNMENT_FIELDS, "expected_revision")
-        raw = await _read_json_object(request, fields, "INVALID_ASSIGNMENT_PAYLOAD")
+        raw = await _read_json_object(
+            request,
+            fields,
+            "INVALID_ASSIGNMENT_PAYLOAD",
+            optional_fields=_SPECIAL_RATE_FIELDS,
+        )
         payload = _normalize_assignment_payload(raw)
         expected_revision = _positive_integer(
             raw["expected_revision"], "expected_revision", "INVALID_ASSIGNMENT_PAYLOAD"
@@ -421,6 +434,7 @@ def create_workforce_router(
                 UPDATE crew_assignments
                 SET worker_id = ?, role = ?, scheduled_start_on = ?,
                     scheduled_end_on = ?, pay_basis = ?, rate_cents = ?, notes = ?,
+                    night_shift_rate_cents = ?, business_trip_rate_cents = ?,
                     revision = revision + 1, updated_at = ?
                 WHERE id = ? AND project_id = ?
                 """,
@@ -432,6 +446,12 @@ def create_workforce_router(
                     payload["pay_basis"],
                     payload["rate_cents"],
                     payload["notes"],
+                    payload.get(
+                        "night_shift_rate_cents", current["night_shift_rate_cents"]
+                    ),
+                    payload.get(
+                        "business_trip_rate_cents", current["business_trip_rate_cents"]
+                    ),
                     timestamp,
                     identifier,
                     project["id"],
@@ -570,7 +590,10 @@ def create_workforce_router(
         connection: sqlite3.Connection = connection_dependency,
     ) -> dict[str, object]:
         raw = await _read_json_object(
-            request, _LABOR_CREATE_FIELDS, "INVALID_LABOR_PAYLOAD"
+            request,
+            _LABOR_CREATE_FIELDS,
+            "INVALID_LABOR_PAYLOAD",
+            optional_fields=("work_type",),
         )
         payload = _normalize_single_labor(raw)
         key = _read_idempotency_key(request)
@@ -635,6 +658,7 @@ def create_workforce_router(
             request,
             (*_LABOR_CREATE_FIELDS, "expected_revision"),
             "INVALID_LABOR_PAYLOAD",
+            optional_fields=("work_type", "rate_cents"),
         )
         payload = _normalize_single_labor(raw, include_revision=True)
         timestamp = _timestamp(now)
@@ -648,12 +672,34 @@ def create_workforce_router(
                 connection, project_id, int(payload["assignment_id"])
             )
             work_date = str(payload["work_date"])
+            same_identity = (
+                int(current["assignment_id"]) == int(assignment["id"])
+                and current["work_date"] == work_date
+            )
+            if same_identity:
+                # 安排后来可能换人；更正原记录不能将历史劳动转给新施工员。
+                assignment = {**assignment, "worker_id": current["worker_id"]}
+            if (
+                int(current["worker_id"]) != int(assignment["worker_id"])
+                and connection.execute(
+                    "SELECT 1 FROM payroll_payment_allocations WHERE entry_id = ? LIMIT 1",
+                    (identifier,),
+                ).fetchone() is not None
+            ):
+                # 已冲销付款也属于原人员历史，不能随上工更正转移给另一人。
+                raise WorkforceApiError(
+                    status.HTTP_409_CONFLICT,
+                    "该上工记录已有工资分配，不能更换人员；请先核对原人员已付款，"
+                    "再作废旧上工并新建正确人员的记录",
+                    "LABOR_PAYROLL_WORKER_IMMUTABLE",
+                )
             _require_replacement_identity_unchanged(
                 current,
                 assignment,
                 work_date,
             )
-            _require_worker_available_for_date(assignment, work_date)
+            if not same_identity:
+                _require_worker_available_for_date(assignment, work_date)
             _require_labor_slot_available(
                 connection,
                 project_id,
@@ -662,15 +708,10 @@ def create_workforce_router(
                 work_date,
                 excluding_entry_id=identifier,
             )
-            snapshot = (
-                current
-                if int(current["assignment_id"]) == int(assignment["id"])
-                else None
-            )
             values = _labor_values(
                 payload,
                 assignment,
-                snapshot,
+                current,
                 error_code="INVALID_LABOR_PAYLOAD",
                 field="body",
             )
@@ -801,13 +842,7 @@ def _list_assignments(
     ).fetchone()[0]
     rows = connection.execute(
         f"""
-        SELECT a.id, p.project_code, a.worker_id, w.name AS worker_name,
-               w.phone AS worker_phone, a.role, a.scheduled_start_on,
-               a.scheduled_end_on, a.pay_basis, a.rate_cents, a.notes,
-               a.status, a.revision, a.created_at, a.updated_at
-        FROM crew_assignments a
-        JOIN projects p ON p.id = a.project_id
-        JOIN workers w ON w.id = a.worker_id
+        {_ASSIGNMENT_SELECT}
         WHERE a.project_id = ?{status_clause}
         ORDER BY a.scheduled_start_on, a.id
         LIMIT ? OFFSET ?
@@ -882,6 +917,8 @@ def _save_labor_entries(
         existing = _labor_by_assignment_date(
             connection, int(assignment["id"]), work_date, status_filter="active"
         )
+        if existing is not None:
+            assignment = {**assignment, "worker_id": existing["worker_id"]}
         worker_id = int(assignment["worker_id"])
         replaced = None if existing is not None else _labor_by_worker_date(
             connection,
@@ -956,13 +993,37 @@ def _labor_values(
     error_code: str = "INVALID_LABOR_BATCH_PAYLOAD",
     field: str = "entries",
 ) -> dict[str, object]:
-    pay_basis = str(
-        existing["pay_basis"] if existing is not None else assignment["pay_basis"]
-    )
-    rate_cents = int(
-        existing["rate_cents"] if existing is not None else assignment["rate_cents"]
-    )
     attendance = str(entry["attendance_status"])
+    same_assignment = (
+        existing is not None
+        and int(existing["assignment_id"]) == int(assignment["id"])
+    )
+    work_type = str(
+        entry.get("work_type", existing["work_type"] if existing else "regular")
+    )
+    if attendance in {"absent", "leave"}:
+        # 未出勤没有夜班/出差计价事实，不为未设置的工价虚构零元快照。
+        work_type = str(
+            existing["work_type"] if same_assignment else "regular"
+        )
+    keep_snapshot = (
+        same_assignment and work_type == existing["work_type"]
+    )
+    pay_basis = str(existing["pay_basis"] if keep_snapshot else assignment["pay_basis"])
+    rate_field = "rate_cents" if work_type == "regular" else f"{work_type}_rate_cents"
+    if "rate_cents" in entry:
+        selected_rate = entry["rate_cents"]
+    elif keep_snapshot:
+        selected_rate = existing["rate_cents"]
+    else:
+        selected_rate = assignment[rate_field]
+    if selected_rate is None:
+        raise _validation_error(
+            error_code,
+            rate_field,
+            "请先设置所选上工类型的工价，或在历史记录中填写本次工价",
+        )
+    rate_cents = int(selected_rate)
     day_fraction_milli = entry["day_fraction_milli"]
     work_minutes = entry["work_minutes"]
     if attendance == "present" and pay_basis == "daily":
@@ -971,6 +1032,10 @@ def _labor_values(
                 error_code,
                 field,
                 "daily work requires day_fraction only",
+            )
+        if work_type != "regular" and day_fraction_milli != 1000:
+            raise _validation_error(
+                error_code, field, "夜班和出差按独立日薪计价，上工量必须为一天"
             )
         cost_cents = (rate_cents * int(day_fraction_milli) + 500) // 1000
     elif attendance == "present" and pay_basis == "hourly":
@@ -1004,6 +1069,7 @@ def _labor_values(
     return {
         "assignment_id": assignment["id"],
         "worker_id": assignment["worker_id"],
+        "work_type": work_type,
         "attendance_status": attendance,
         "day_fraction_milli": day_fraction_milli,
         "work_minutes": work_minutes,
@@ -1029,8 +1095,8 @@ def _insert_labor_entry(
         INSERT INTO labor_entries
             (project_id, assignment_id, worker_id, replaces_entry_id, work_date, attendance_status,
              day_fraction_milli, work_minutes, pay_basis, rate_cents, cost_cents,
-             work_summary, notes, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             work_summary, notes, work_type, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
             project_id,
@@ -1046,6 +1112,7 @@ def _insert_labor_entry(
             values["cost_cents"],
             values["work_summary"],
             values["notes"],
+            values["work_type"],
             timestamp,
             timestamp,
         ),
@@ -1063,6 +1130,7 @@ def _update_labor_entry(
         """
         UPDATE labor_entries
         SET attendance_status = ?, day_fraction_milli = ?, work_minutes = ?,
+            work_type = ?, pay_basis = ?, rate_cents = ?,
             cost_cents = ?, work_summary = ?, notes = ?, revision = revision + 1,
             updated_at = ?
         WHERE id = ?
@@ -1071,6 +1139,9 @@ def _update_labor_entry(
             values["attendance_status"],
             values["day_fraction_milli"],
             values["work_minutes"],
+            values["work_type"],
+            values["pay_basis"],
+            values["rate_cents"],
             values["cost_cents"],
             values["work_summary"],
             values["notes"],
@@ -1093,7 +1164,7 @@ def _replace_labor_entry(
         SET assignment_id = ?, worker_id = ?, work_date = ?,
             attendance_status = ?, day_fraction_milli = ?, work_minutes = ?,
             pay_basis = ?, rate_cents = ?, cost_cents = ?, work_summary = ?,
-            notes = ?, revision = revision + 1, updated_at = ?
+            notes = ?, work_type = ?, revision = revision + 1, updated_at = ?
         WHERE id = ?
         """,
         (
@@ -1108,6 +1179,7 @@ def _replace_labor_entry(
             values["cost_cents"],
             values["work_summary"],
             values["notes"],
+            values["work_type"],
             timestamp,
             entry_id,
         ),
@@ -1134,6 +1206,10 @@ def _labor_entry_matches(
 ) -> bool:
     return (
         existing["status"] == "active"
+        and (
+            entry["attendance_status"] in {"absent", "leave"}
+            or existing["work_type"] == entry.get("work_type", existing["work_type"])
+        )
         and all(
             existing[field] == entry[field]
             for field in (
@@ -1182,6 +1258,15 @@ def _normalize_assignment_payload(payload: dict[str, object]) -> dict[str, objec
         ),
     }
     end = normalized["scheduled_end_on"]
+    for field in _SPECIAL_RATE_FIELDS:
+        if field in payload:
+            normalized[field] = (
+                None
+                if payload[field] is None
+                else _nonnegative_integer(
+                    payload[field], field, "INVALID_ASSIGNMENT_PAYLOAD"
+                )
+            )
     if end is not None and str(end) < str(normalized["scheduled_start_on"]):
         raise _validation_error(
             "INVALID_ASSIGNMENT_PAYLOAD",
@@ -1203,7 +1288,9 @@ def _normalize_labor_batch(payload: dict[str, object]) -> dict[str, object]:
     normalized: list[dict[str, object]] = []
     seen_assignments: set[int] = set()
     for index, raw in enumerate(entries):
-        if not isinstance(raw, dict) or set(raw) != set(_LABOR_ENTRY_FIELDS):
+        if not isinstance(raw, dict) or not (
+            set(_LABOR_ENTRY_FIELDS) <= set(raw) <= {*_LABOR_ENTRY_FIELDS, "work_type"}
+        ):
             raise _validation_error(
                 "INVALID_LABOR_BATCH_PAYLOAD", f"entries.{index}", "has invalid fields"
             )
@@ -1257,6 +1344,14 @@ def _normalize_single_labor(
         normalized["expected_revision"] = _positive_integer(
             payload["expected_revision"], "expected_revision", error_code
         )
+        if "rate_cents" in payload:
+            normalized["rate_cents"] = _nonnegative_integer(
+                payload["rate_cents"], "rate_cents", error_code
+            )
+    if "work_type" in payload:
+        normalized["work_type"] = _enum_value(
+            payload["work_type"], "work_type", _WORK_TYPES, error_code
+        )
     return normalized
 
 
@@ -1282,7 +1377,7 @@ def _normalize_labor_entry(
             1440,
             "INVALID_LABOR_BATCH_PAYLOAD",
         )
-    return {
+    normalized: dict[str, object] = {
         "assignment_id": _positive_integer(
             payload["assignment_id"],
             f"{prefix}.assignment_id",
@@ -1307,18 +1402,30 @@ def _normalize_labor_entry(
         ),
         "expected_revision": expected,
     }
+    if "work_type" in payload:
+        normalized["work_type"] = _enum_value(
+            payload["work_type"],
+            f"{prefix}.work_type",
+            _WORK_TYPES,
+            "INVALID_LABOR_BATCH_PAYLOAD",
+        )
+    return normalized
 
 
 async def _read_json_object(
     request: Request,
     fields: tuple[str, ...],
     error_code: str,
+    *,
+    optional_fields: tuple[str, ...] = (),
 ) -> dict[str, object]:
     try:
         payload: Any = await request.json()
     except (RecursionError, UnicodeError, ValueError):
         raise _validation_error(error_code, "body", "must be valid JSON") from None
-    if not isinstance(payload, dict) or set(payload) != set(fields):
+    if not isinstance(payload, dict) or not (
+        set(fields) <= set(payload) <= {*fields, *optional_fields}
+    ):
         raise _validation_error(error_code, "body", "has invalid fields")
     return payload
 
@@ -1588,6 +1695,7 @@ def _require_assignment_for_labor(
     row = connection.execute(
         """
         SELECT a.id, a.project_id, a.worker_id, a.pay_basis, a.rate_cents,
+               a.night_shift_rate_cents, a.business_trip_rate_cents,
                a.status, w.status AS worker_status, w.inactive_on
         FROM crew_assignments a
         JOIN workers w ON w.id = a.worker_id
@@ -1610,6 +1718,7 @@ def _require_assignment_for_labor(
         "status",
         "worker_status",
         "inactive_on",
+        *_SPECIAL_RATE_FIELDS,
     )
     response = {field: row[field] for field in fields}
     if response["status"] == "cancelled":
@@ -1647,7 +1756,8 @@ def _labor_by_assignment_date(
 ) -> dict[str, object] | None:
     row = connection.execute(
         """
-        SELECT id, worker_id, attendance_status, day_fraction_milli, work_minutes,
+        SELECT id, assignment_id, worker_id, work_type, attendance_status,
+               day_fraction_milli, work_minutes,
                pay_basis, rate_cents, work_summary, notes, status, revision,
                replaces_entry_id
         FROM labor_entries
@@ -1671,6 +1781,8 @@ def _labor_by_assignment_date(
         "status",
         "revision",
         "replaces_entry_id",
+        "assignment_id",
+        "work_type",
     )
     return {field: row[field] for field in fields}
 
@@ -1685,7 +1797,7 @@ def _labor_by_worker_date(
 ) -> dict[str, object] | None:
     row = connection.execute(
         """
-        SELECT id, assignment_id, worker_id, attendance_status,
+        SELECT id, assignment_id, worker_id, work_type, attendance_status,
                day_fraction_milli, work_minutes, pay_basis, rate_cents,
                work_summary, notes, status, revision, replaces_entry_id
         FROM labor_entries
@@ -1710,6 +1822,7 @@ def _labor_by_worker_date(
         "status",
         "revision",
         "replaces_entry_id",
+        "work_type",
     )
     return {field: row[field] for field in fields}
 
@@ -1830,6 +1943,7 @@ def _worker_response(row: sqlite3.Row) -> dict[str, object]:
 
 def _assignment_response(row: sqlite3.Row) -> dict[str, object]:
     fields = (
+        *_SPECIAL_RATE_FIELDS,
         "id",
         "project_code",
         "worker_id",
@@ -1851,6 +1965,7 @@ def _assignment_response(row: sqlite3.Row) -> dict[str, object]:
 
 def _labor_response(row: sqlite3.Row) -> dict[str, object]:
     fields = (
+        "work_type",
         "id",
         "project_code",
         "assignment_id",
@@ -2077,6 +2192,7 @@ _ASSIGNMENT_SELECT = """
 SELECT a.id, p.project_code, a.worker_id, w.name AS worker_name,
        w.phone AS worker_phone, a.role, a.scheduled_start_on,
        a.scheduled_end_on, a.pay_basis, a.rate_cents, a.notes,
+       a.night_shift_rate_cents, a.business_trip_rate_cents,
        a.status, a.revision, a.created_at, a.updated_at
 FROM crew_assignments a
 JOIN projects p ON p.id = a.project_id
@@ -2087,6 +2203,7 @@ _LABOR_SELECT = """
 SELECT e.id, p.project_code, e.assignment_id, e.worker_id,
        w.name AS worker_name, e.replaces_entry_id, e.work_date, e.attendance_status,
        e.day_fraction_milli, e.work_minutes, e.pay_basis, e.rate_cents,
+       e.work_type,
        e.cost_cents, e.work_summary, e.notes, e.status, e.void_reason,
        e.voided_at, e.revision,
        e.created_at, e.updated_at

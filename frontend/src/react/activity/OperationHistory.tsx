@@ -26,8 +26,9 @@ function changeText(value: unknown, key: string): string {
   if (typeof value === 'string' && key.endsWith('_at')) return formatChineseDateTime(value)
   if (typeof value === 'string' && key.endsWith('_on')) return formatChineseDate(value)
   if (typeof value === 'number' && key.endsWith('_cents')) return formatMoney(value)
+  if (typeof value === 'number' && key === 'day_fraction_milli') return `${value / 1000} 天`
   if (typeof value === 'boolean') return value ? '是' : '否'
-  return typeof value === 'object' ? JSON.stringify(value) : ((key.includes('status') || ['pay_basis', 'payment_method'].includes(key)) ? statusLabels[String(value)] ?? String(value) : String(value))
+  return typeof value === 'object' ? JSON.stringify(value) : ((key.includes('status') || ['pay_basis', 'payment_method', 'work_type', 'kind'].includes(key)) ? statusLabels[String(value)] ?? String(value) : String(value))
 }
 export function OperationHistory({
   resourceType,

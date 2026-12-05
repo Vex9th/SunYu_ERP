@@ -247,6 +247,7 @@ export interface Editor {
   accept?: string
   files?: File[]
   extra?: (values: Values) => ReactNode
+  deriveValues?: (changed: Values, values: Values) => Values | undefined
   submit: (values: Values, files: File[]) => Promise<void>
   frozen?: boolean
   draft?: boolean
@@ -372,7 +373,11 @@ export function ActionDrawer({
             form={form}
             layout="vertical"
             disabled={busy || editor?.frozen}
-            onValuesChange={(_, next) => rememberDraft(next)}
+            onValuesChange={(changed, next) => {
+              const derived = editor?.deriveValues?.(changed, next)
+              if (derived) form.setFieldsValue(derived)
+              rememberDraft({ ...next, ...derived })
+            }}
             onFinish={(next) => void onSave({ ...editor?.initial, ...next }, files)}
           >
             {Array.from(

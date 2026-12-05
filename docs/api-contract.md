@@ -699,6 +699,8 @@ P1 不允许超付款、超到货或超开票；超下单必须填写原因。�
 
 `rate_cents` 在排单中固化：`daily` 表示分/日，`hourly` 表示分/小时。修改施工员档案不改写历史项目工资。
 
+排单新增可选字段 `night_shift_rate_cents`（夜班工价）、`business_trip_rate_cents`（出差工价），单位随 `pay_basis`。二者为非负整数分；`null` 表示未设置，`0` 表示明确零价。更新时省略字段保留原值，传 `null` 清空。独立工价替代普通工价，不与普通工价相加；更改安排工价不会重算已有上工记录。
+
 排单状态变更与不可变事件记录在同一事务内提交；事件保留 `from_status`、`to_status`、`effective_at` 和 `reason`，不得更新或删除。
 
 ### 6.2 当日上工和施工日报
@@ -717,7 +719,13 @@ P1 不允许超付款、超到货或超开票；超下单必须填写原因。�
 | POST | `/api/projects/{project_code}/site-daily-reports/{work_date}/confirm` | `confirmed_at`、`expected_revision` |
 | POST | `/api/projects/{project_code}/site-daily-reports/{work_date}/reopen` | `reason`、`expected_revision` |
 
-日薪记录使用 `day_fraction: "0.500"`，范围大于 0 且不超过 1；时薪记录使用整数 `work_minutes`。后端按排单费率计算并固化 `cost_cents`。
+日薪普通记录的 UI 提供 `day_fraction: "0.500" | "1.000"`；API 兼容既有大于 0 且不超过 1 的三位小数上工量。时薪记录使用整数 `work_minutes`（1～1440）。后端按选定工价计算并固化 `pay_basis`、`rate_cents` 和 `cost_cents`，金额按分四舍五入。
+
+单条新增、编辑和批量条目支持可选 `work_type: regular | night_shift | business_trip`。新增缺省为普通；编辑省略时保留原类型。夜班和出差日薪按一整天计算，时薪沿用分钟计薪。到场登记选择未配置的独立工价返回 `422`，不会默认为普通工资或零价。
+
+历史记录 `PUT` 额外支持可选 `rate_cents`，仅修改本条计薪单价；批量及新增接口不接受该覆盖字段。同安排、同类型默认保留历史计薪快照，明确更换安排或类型时使用新安排的对应工价。作废记录仍不可更正，`expected_revision` 继续防止覆盖他人修改。修改类型、工价和成本记录在操作历史中，新工价字段与普通薪资同样按权限脱敏。
+
+缺勤或请假要求 `day_fraction`、`work_minutes` 均为 `null`，成本为零且不要求特殊工价。新记录按普通类型保存；同安排的已有记录保留原类型和计薪快照，不因临时选择其他类型而改变原工价。
 
 ### 6.3 现场补买和人员垫资
 
@@ -839,3 +847,36 @@ ProjectRepository / ProcurementRepository / WorkforceRepository
 - 写入与操作记录在同一事务提交；同一次保存的多条 SQL 合并为真实的修改前/后值。失败写入无事件，幂等重试不重复建单或记事件。凭据、原文件内容和内部路径不进入记录。
 - 业务响应带可选 `activity_summary`，包含 `created_by`、`last_actor`、`last_action`、`last_at`。采购单历史同时显示到货、付款、进项发票等子记录操作；记录列表、摘要和字段遵循同一权限范围。
 - 文件及报价原件在成功准备读取后记录“请求下载”，不把发出下载请求视为文件传输完成。账户切换或授权变化会清空前端旧身份缓存和待重试提交。
+
+### 采购清单 Excel 复用（2026-12-05）
+
+- `GET /api/projects/{project_code}/procurement-list-export.xlsx`：导出本项目全部清单；重复 `list_ids=1&list_ids=2` 参数可选择多份，导出范围不受列表当前分页影响。要求项目权限、`procurement.lines.export` 和 `sensitive.procurement_prices`。
+- 导出工作簿保留原十列物料字段，追加 `清单分组`、`清单名称`、`清单备注`，包含成本单价和报价单价。分组键区分同名清单，支持空清单；文本按字面导出，禁止导入公式。仅支持单工作表，最多 10,000 数据行。
+- 原 `POST .../procurement-imports/preview` 和确认接口继续使用。预览增加 `lists: [{group_key,name,notes,rows}]`；新格式确认提交 `{expected_revision}`，旧十列模板仍提交 `{expected_revision,list_name}`。
+- 确认响应增加 `procurement_lists` 和 `confirmed_list_ids`，原首项 `procurement_list`、`confirmed_list_id` 保留。所有分组在同一事务中创建，任一失败全体回滚。每份清单及明细均生成新 ID、待确认状态，原项目采购、付款、到货、库存和操作事实不复制。重复请求沿用原幂等键。
+
+### 人员工资与薪资结算（2026-12-05）
+
+入口为 `/payroll` 和 `/payroll/workers/{worker_id}`；施工人员姓名在有权限时链接至工资台账。新增 `payroll.view`、`payroll.initialize`、`payroll.pay`、`payroll.reverse` 四项权限，查看依赖 `workforce.view`、`sensitive.salary_costs`。旧组不会自动获得这些权限，主账号在“账号与权限”分配。
+
+| 方法 | 路径（前缀 `/api/payroll`） | 作用 |
+| --- | --- | --- |
+| GET | `/workers?query=&from=&to=&project_code=&page=&page_size=` | 按工人汇总可见项目工资 |
+| GET | `/workers/{id}?from=&to=&project_code=` | 工人、汇总、期初状态、可见项目 |
+| GET | `/workers/{id}/entries` | 上工明细，支持同样筛选和分页 |
+| GET | `/workers/{id}/payments` | 期初与后续付款，支持同样筛选和分页 |
+| POST | `/workers/{id}/opening` | `{cutoff_on,amount_cents,notes}`，登记期初累计已付 |
+| POST | `/workers/{id}/preview` | `{amount_cents,from_date,to_date,project_code}`，预览较早优先的分配 |
+| POST | `/workers/{id}/payments` | `{paid_on,amount_cents,payment_method,notes,allocations:[{entry_id,expected_revision,amount_cents}]}` |
+| POST | `/payments/{id}/void` | `{expected_revision,reason}`，留痕冲销付款 |
+
+除预览外，POST 均要求 `Idempotency-Key`。预览金额 0 返回全部未付候选、分配金额为 0；正金额默认先旧后新并返回剩余候选，允许用户调整后确认。实际提交分配只包含正金额行，付款方式为 `bank_transfer|cash|other`。
+
+- 应付按有效、到场的 `labor_entries.cost_cents` 快照汇总。`day_milli` 是日薪工日千分数，`attendance_days` 是跨项目去重的出勤日期数；出差、夜班日期另计，小时工资只累计 `work_minutes`，不擅自折算天数。
+- `earned_cents` 为应付，`paid_cents` 为有效期初及付款分配，`balance_cents` 为两者之差；`unpaid_cents` 累加各上工记录正余额，`credit_cents` 单列负余额绝对值。未初始化显示“历史已付待补录”，不能把已知应付当作真实欠款。
+- 期初全部对应现有上工记录，金额不得超过截止日有效工资，允许填 0 启用。期初的 `paid_on`、`payment_method` 为 null，不编造历史付款日期或经手人；`actor_name` 是本次实际补录人。补录需覆盖该人员所有相关项目，零元无项目期初仅主账号可见。
+- 后续付款日期必须晚于期初截止日；支持跨项目、分次付款，不能超付。同事务内重查版本、余额、权限并保存分配、操作人和审计。付款不修改上工成本，也不增加项目人工成本。
+- 付款原始事实不可改删，错误付款通过冲销更正；更正期初前须先冲销后续有效付款。历史上工减少或作废时已付事实保留，多付余额单列并阻止继续付款。已经存在分配的上工记录（含付款已冲销）不能换人，返回 `LABOR_PAYROLL_WORKER_IMMUTABLE`；应核对原人员已付后作废旧上工、另建正确记录。
+- 金额按上工日期和项目归属筛选，付款另显示实际日期。部分可见跨项目付款仅返回可见分配金额，`partially_visible=true`，不返回整笔备注、冲销原因或整笔操作历史。
+- 曾经结果未知的请求遇到权限变化拒绝仍保留原请求标识，恢复权限后原样确认；账号切换清理旧账号载荷。`operation-history/payroll_payment/{id}` 展示期初、付款、冲销的实际操作人和时间。
+- 迁移 `031_payroll.sql` 仅新增工资付款、项目范围和分配表，不修改或回填历史人工成本和采购金额。

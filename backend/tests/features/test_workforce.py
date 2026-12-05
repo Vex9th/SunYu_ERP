@@ -402,6 +402,8 @@ def test_workforce_audit_migration_preserves_existing_voided_labor(
             "026_accounts_access",
             "027_procurement_line_confirmation",
             "028_operation_history",
+            "029_procurement_entity_ids",
+            "030_labor_work_types",
         ]
         preserved = connection.execute(
             "SELECT * FROM labor_entries WHERE id = 1"
@@ -1860,6 +1862,8 @@ def test_workforce_audit_migration_preserves_legacy_report_cycles_without_fake_s
             "026_accounts_access",
             "027_procurement_line_confirmation",
             "028_operation_history",
+            "029_procurement_entity_ids",
+            "030_labor_work_types",
         ]
         confirmed_versions = connection.execute(
             "SELECT * FROM site_daily_report_versions WHERE report_id = 1"

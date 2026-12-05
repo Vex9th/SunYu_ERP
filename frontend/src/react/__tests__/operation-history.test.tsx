@@ -21,4 +21,17 @@ describe('就地操作记录', () => {
     expect(screen.queryByText('revision')).toBeNull()
   })
   it('403 后清空事件并显示无权限', async () => { vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(JSON.stringify({ detail: '无权限' }), { status: 403 })); renderHistory(); fireEvent.click(screen.getByRole('button', { name: '查看操作记录' })); expect(await screen.findByText('无权查看此对象的操作记录')).toBeTruthy() })
+  it('上工更正显示中文类型、天数和独立工价', async () => {
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(JSON.stringify({ items: [{ id: 3, action: 'workforce.labor.update', actor_name: '施工主管', group_name: '工程组', occurred_at: '2026-11-23T01:00:00Z', summary: '更正上工', reason: null, changes: {
+      work_type: { before: 'regular', after: 'business_trip' },
+      day_fraction_milli: { before: 500, after: 1000 },
+      night_shift_rate_cents: { before: null, after: 45000 },
+    } }], next_before_id: null }), { status: 200 }))
+    renderHistory()
+    fireEvent.click(screen.getByRole('button', { name: '查看操作记录' }))
+    expect(await screen.findByText('普通 → 出差')).toBeTruthy()
+    expect(screen.getByText('0.5 天 → 1 天')).toBeTruthy()
+    expect(screen.getByText('夜班工价')).toBeTruthy()
+    expect(screen.getByText('— → ¥450.00')).toBeTruthy()
+  })
 })

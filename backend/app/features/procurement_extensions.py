@@ -56,7 +56,8 @@ _MAX_XLSX_MEMBERS = 256
 _MAX_XLSX_UNCOMPRESSED_BYTES = 128 * 1024 * 1024
 _MAX_XLSX_MEMBER_BYTES = 64 * 1024 * 1024
 _MAX_XLSX_COMPRESSION_RATIO = 200
-_IMPORT_CONFIRM_FIELDS = {"list_name", "expected_revision"}
+_IMPORT_CONFIRM_FIELDS = {"expected_revision"}
+_GROUP_HEADERS = (*base._TEMPLATE_HEADERS, "清单分组", "清单名称", "清单备注")
 _ORDER_UPDATE_FIELDS = {*base._ORDER_FIELDS, "expected_revision"}
 _CANCEL_FIELDS = {"reason", "expected_revision"}
 _ALLOCATION_FIELDS = {"purchase_order_line_id", "amount_cents"}
@@ -109,6 +110,44 @@ def create_procurement_extensions_router(
         require_authenticated_session(request, settings.session_secret, connection)
 
     authentication_dependency = Depends(require_session)
+
+    @router.get("/api/projects/{project_code}/procurement-list-export.xlsx")
+    def export_procurement_lists(
+        project_code: str,
+        request: Request,
+        _: None = authentication_dependency,
+        connection: sqlite3.Connection = connection_dependency,
+    ) -> StreamingResponse:
+        project = base._project(connection, base._normalize_project_path(project_code))
+        selected = {base._parse_identifier(value) for value in request.query_params.getlist("list_ids")}
+        # 一条查询取得全部分组及明细快照，不受列表分页影响，空清单也保留。
+        rows = connection.execute(
+            """
+            SELECT pl.id AS list_id, pl.name AS list_name, pl.notes AS list_notes,
+                   l.sequence_no, l.category, l.name, l.specification, l.brand,
+                   l.model, l.quantity_milli, l.unit, l.unit_cost_cents,
+                   l.quoted_unit_price_cents
+            FROM procurement_lists pl
+            LEFT JOIN procurement_lines l ON l.procurement_list_id = pl.id
+            WHERE pl.project_id = ?
+            ORDER BY pl.id, l.sequence_no, l.id
+            """, (project["id"],),
+        ).fetchall()
+        available_ids = {int(row["list_id"]) for row in rows}
+        if selected - available_ids:
+            raise base._not_found("Procurement list not found")
+        if selected:
+            rows = [row for row in rows if int(row["list_id"]) in selected]
+        if not rows:
+            raise base._business_conflict("No procurement lists to export", "PROCUREMENT_EXPORT_EMPTY")
+        if len(rows) > _MAX_IMPORT_ROWS:
+            raise base._invalid_payload("Procurement export exceeds 10000 rows; select fewer lists")
+        content = _procurement_export_workbook(rows)
+        return StreamingResponse(
+            _quote_download_chunks(BytesIO(content)),
+            media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            headers={"Content-Disposition": 'attachment; filename="procurement-lists.xlsx"'},
+        )
 
     @router.post(
         "/api/projects/{project_code}/procurement-imports/preview",
@@ -250,10 +289,11 @@ def create_procurement_extensions_router(
             request,
             _IMPORT_CONFIRM_FIELDS,
             "Invalid procurement import payload",
+            optional_fields={"list_name"},
         )
         normalized = {
-            "list_name": base._required_text(
-                payload["list_name"], "Invalid procurement import payload"
+            "list_name": base._optional_text(
+                payload.get("list_name"), "Invalid procurement import payload"
             ),
             "expected_revision": base._positive_integer(
                 payload["expected_revision"], "Invalid procurement import payload"
@@ -298,84 +338,86 @@ def create_procurement_extensions_router(
                     "Procurement import has validation errors",
                     "PROCUREMENT_IMPORT_HAS_ERRORS",
                 )
-            if not rows:
-                raise base._business_conflict(
-                    "Procurement import is empty", "PROCUREMENT_IMPORT_EMPTY"
-                )
+            groups = preview.get("lists") or []
+            if not groups:
+                if not rows:
+                    raise base._business_conflict(
+                        "Procurement import is empty", "PROCUREMENT_IMPORT_EMPTY"
+                    )
+                name = base._required_text(normalized["list_name"], "Invalid procurement import payload")
+                groups = [{"name": name, "notes": None, "rows": rows}]
             storage_key = idempotency_storage_key(scope, key)
             inventory_matches = _inventory_exact_matches(connection)
-            list_cursor = connection.execute(
-                """
-                INSERT INTO procurement_lists
-                    (project_id, name, notes, status, revision,
-                     create_idempotency_key, create_request_hash,
-                     created_at, updated_at)
-                VALUES (?, ?, NULL, 'draft', 1, ?, ?, ?, ?)
-                """,
-                (
-                    project["id"],
-                    normalized["list_name"],
-                    _derived_storage_key(storage_key, "list"),
-                    request_hash,
-                    timestamp,
-                    timestamp,
-                ),
-            )
-            list_id = base._last_insert_id(list_cursor)
-            for index, line in enumerate(rows, start=1):
-                normalized_line = base._normalize_line(line)
-                inventory_item_id = inventory_matches.get(
-                    _inventory_identity_from_line(normalized_line)
-                )
-                connection.execute(
+            list_ids: list[int] = []
+            for group_index, group in enumerate(groups):
+                list_cursor = connection.execute(
                     """
-                    INSERT INTO procurement_lines
-                        (id, procurement_list_id, inventory_item_id, sequence_no,
-                         category, name, specification, brand, model,
-                         quantity_milli, unit, unit_cost_cents,
-                         quoted_unit_price_cents, revision,
+                    INSERT INTO procurement_lists
+                        (project_id, name, notes, status, revision,
                          create_idempotency_key, create_request_hash,
                          created_at, updated_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, 'draft', 1, ?, ?, ?, ?)
                     """,
                     (
-                        next_entity_id(connection, "procurement_lines"),
-                        list_id,
-                        inventory_item_id,
-                        normalized_line["sequence_no"],
-                        normalized_line["category"],
-                        normalized_line["name"],
-                        normalized_line["specification"],
-                        normalized_line["brand"],
-                        normalized_line["model"],
-                        normalized_line["quantity_milli"],
-                        normalized_line["unit"],
-                        normalized_line["unit_cost_cents"],
-                        normalized_line["quoted_unit_price_cents"],
-                        _derived_storage_key(storage_key, f"line:{index}"),
-                        base._request_hash(line),
-                        timestamp,
-                        timestamp,
+                        project["id"], group["name"], group["notes"],
+                        _derived_storage_key(storage_key, f"list:{group_index}"),
+                        request_hash, timestamp, timestamp,
                     ),
                 )
+                list_id = base._last_insert_id(list_cursor)
+                list_ids.append(list_id)
+                for index, line in enumerate(group["rows"], start=1):
+                    normalized_line = base._normalize_line(line)
+                    inventory_item_id = inventory_matches.get(
+                        _inventory_identity_from_line(normalized_line)
+                    )
+                    connection.execute(
+                        """
+                        INSERT INTO procurement_lines
+                            (id, procurement_list_id, inventory_item_id, sequence_no,
+                             category, name, specification, brand, model,
+                             quantity_milli, unit, unit_cost_cents,
+                             quoted_unit_price_cents, revision,
+                             create_idempotency_key, create_request_hash,
+                             created_at, updated_at)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)
+                        """,
+                        (
+                            next_entity_id(connection, "procurement_lines"),
+                            list_id, inventory_item_id,
+                            normalized_line["sequence_no"], normalized_line["category"],
+                            normalized_line["name"], normalized_line["specification"],
+                            normalized_line["brand"], normalized_line["model"],
+                            normalized_line["quantity_milli"], normalized_line["unit"],
+                            normalized_line["unit_cost_cents"], normalized_line["quoted_unit_price_cents"],
+                            _derived_storage_key(storage_key, f"line:{group_index}:{index}"),
+                            base._request_hash(line), timestamp, timestamp,
+                        ),
+                    )
+            preview["confirmed_list_ids"] = list_ids
             connection.execute(
                 """
                 UPDATE procurement_imports
                 SET status = 'confirmed', revision = revision + 1,
-                    confirmed_list_id = ?, updated_at = ?
+                    confirmed_list_id = ?, preview_json = ?, updated_at = ?
                 WHERE id = ? AND revision = ?
                 """,
-                (list_id, timestamp, identifier, normalized["expected_revision"]),
+                (list_ids[0], json.dumps(preview, ensure_ascii=False, sort_keys=True),
+                 timestamp, identifier, normalized["expected_revision"]),
             )
             updated_import = _import_row(connection, identifier, int(project["id"]))
-            list_row = base._list_row(connection, list_id, int(project["id"]))
-            if updated_import is None or list_row is None:
+            if updated_import is None:
                 raise sqlite3.DatabaseError("confirmed procurement import is missing")
+            imported_lists = []
+            for list_id in list_ids:
+                list_row = base._list_row(connection, list_id, int(project["id"]))
+                if list_row is None:
+                    raise sqlite3.DatabaseError("confirmed procurement list is missing")
+                imported_lists.append(base._list_detail(connection, list_row, str(project["project_code"])))
             response = {
                 "import": _import_response(updated_import, str(project["project_code"])),
-                "procurement_list": base._list_detail(
-                    connection, list_row, str(project["project_code"])
-                ),
+                "procurement_list": imported_lists[0],
+                "procurement_lists": imported_lists,
             }
             save_idempotent_response(
                 connection,
@@ -1310,61 +1352,112 @@ async def _read_xlsx_upload(request: Request) -> tuple[str, bytes]:
     return filename, content
 
 
-def _parse_import_workbook(content: bytes) -> dict[str, list[dict[str, object]]]:
+def _procurement_export_workbook(rows: list[sqlite3.Row]) -> bytes:
+    workbook = Workbook()
+    sheet = workbook.active
+    sheet.title = "采购清单"
+    sheet.append(_GROUP_HEADERS)
+    sheet.freeze_panes = "A2"
+    group_keys: dict[int, str] = {}
+    for row in rows:
+        group_key = group_keys.setdefault(int(row["list_id"]), str(len(group_keys) + 1))
+        values = [None] * 10 if row["sequence_no"] is None else [
+            row["sequence_no"], row["category"], row["name"], row["specification"],
+            row["brand"], row["model"], format_quantity(int(row["quantity_milli"])),
+            row["unit"], _cents_text(int(row["unit_cost_cents"])),
+            _cents_text(int(row["quoted_unit_price_cents"])),
+        ]
+        values.extend([group_key, row["list_name"], row["list_notes"]])
+        cells = []
+        for value in values:
+            if isinstance(value, str) and len(value) > 32767:
+                raise base._invalid_payload("Procurement export cell exceeds Excel text limit")
+            cell = Cell(sheet, value=value)
+            if isinstance(value, str):
+                cell.data_type = "s"  # 名称以等号开头也保持文本，禁止形成公式。
+            cells.append(cell)
+        sheet.append(cells)
+    sheet.auto_filter.ref = sheet.dimensions
+    for column, width in zip("ABCDEFGHIJKLM", (8, 14, 26, 22, 18, 20, 14, 10, 18, 18, 12, 36, 36), strict=True):
+        sheet.column_dimensions[column].width = width
+    output = BytesIO()
+    workbook.save(output)
+    workbook.close()
+    return output.getvalue()
+
+
+def _parse_import_workbook(content: bytes) -> dict[str, Any]:
     _validate_xlsx_archive(content)
     workbook: Any | None = None
     try:
         workbook = load_workbook(
             BytesIO(content), read_only=True, data_only=False, keep_links=False
         )
-        if not workbook.worksheets:
-            raise base._invalid_payload("Invalid procurement import workbook")
+        if len(workbook.worksheets) != 1:
+            raise base._invalid_payload("Procurement import must contain one worksheet")
         worksheet = workbook.worksheets[0]
         headers = tuple(cell.value for cell in next(worksheet.iter_rows(min_row=1, max_row=1)))
-        if headers != base._TEMPLATE_HEADERS:
+        if headers not in (base._TEMPLATE_HEADERS, _GROUP_HEADERS):
             raise base._invalid_payload("Invalid procurement import headers")
+        grouped = headers == _GROUP_HEADERS
         if worksheet.max_row > _MAX_IMPORT_ROWS + 1:
             raise base._invalid_payload("Procurement import exceeds 10000 rows")
         rows: list[dict[str, object]] = []
         errors: list[dict[str, object]] = []
-        seen_sequences: set[int] = set()
-        seen_business_rows: set[tuple[object, ...]] = set()
+        groups: dict[str, dict[str, Any]] = {}
+        seen_sequences: dict[str, set[int]] = {}
         data_row_count = 0
         for row_number, worksheet_row in enumerate(
-            worksheet.iter_rows(min_row=2, max_col=len(base._TEMPLATE_HEADERS)),
-            start=2,
+            worksheet.iter_rows(min_row=2, max_col=len(headers)), start=2,
         ):
             if all(cell.value is None for cell in worksheet_row):
                 continue
             data_row_count += 1
             if data_row_count > _MAX_IMPORT_ROWS:
                 raise base._invalid_payload("Procurement import exceeds 10000 rows")
-            normalized, row_errors = _normalize_import_row(worksheet_row, row_number)
+            group_key = "legacy"
+            if grouped:
+                metadata: dict[str, Any] = {}
+                for column, field in enumerate(("group_key", "name", "notes"), start=11):
+                    cell = worksheet_row[column - 1]
+                    try:
+                        if cell.data_type == "f":
+                            raise ValueError
+                        value = cell.value
+                        if field == "group_key" and isinstance(value, (int, float)) and not isinstance(value, bool):
+                            value = _spreadsheet_decimal_text(value)
+                        metadata[field] = (base._optional_text if field == "notes" else base._required_text)(
+                            value, "Invalid procurement import group"
+                        )
+                    except (ApiError, ValueError):
+                        errors.append(_cell_error(row_number, column, field, "清单分组信息无效"))
+                if len(metadata) != 3:
+                    continue
+                group_key = metadata["group_key"]
+                if group_key in groups:
+                    for field, column in (("name", 12), ("notes", 13)):
+                        if groups[group_key][field] != metadata[field]:
+                            errors.append(_cell_error(row_number, column, field, "同一分组的清单信息不一致"))
+                else:
+                    groups[group_key] = {**metadata, "rows": []}
+                # 全空物料区域表示空清单；不能伪造一条空物料。
+                if all(cell.value is None for cell in worksheet_row[:10]):
+                    continue
+            normalized, row_errors = _normalize_import_row(worksheet_row[:10], row_number)
             sequence = normalized.get("sequence_no")
+            sequences = seen_sequences.setdefault(group_key, set())
             if isinstance(sequence, int):
-                if sequence in seen_sequences:
-                    row_errors.append(
-                        _cell_error(row_number, 1, "sequence_no", "序号重复")
-                    )
+                if sequence in sequences:
+                    row_errors.append(_cell_error(row_number, 1, "sequence_no", "序号重复"))
                 else:
-                    seen_sequences.add(sequence)
-            if not row_errors:
-                fingerprint = tuple(
-                    value
-                    for field, value in normalized.items()
-                    if field != "sequence_no"
-                )
-                if fingerprint in seen_business_rows:
-                    row_errors.append(
-                        _cell_error(row_number, 0, "row", "业务字段重复")
-                    )
-                else:
-                    seen_business_rows.add(fingerprint)
+                    sequences.add(sequence)
             if row_errors:
                 errors.extend(row_errors)
             else:
                 rows.append(normalized)
-        return {"rows": rows, "errors": errors}
+                if grouped:
+                    groups[group_key]["rows"].append(normalized)
+        return {"rows": rows, "errors": errors, "lists": list(groups.values())}
     except ApiError:
         raise
     except (
@@ -1535,18 +1628,20 @@ def _cell_error(row: int, column: int, field: str, message: str) -> dict[str, ob
     return {"row": row, "column": column, "field": field, "message": message}
 
 
-def _stored_preview(row: sqlite3.Row) -> dict[str, list[dict[str, object]]]:
+def _stored_preview(row: sqlite3.Row) -> dict[str, Any]:
     try:
         value = json.loads(row["preview_json"])
     except (TypeError, ValueError):
         raise sqlite3.DatabaseError("procurement import preview is invalid") from None
-    if not isinstance(value, dict) or set(value) != {"rows", "errors"}:
+    if not isinstance(value, dict) or not {"rows", "errors"}.issubset(value):
         raise sqlite3.DatabaseError("procurement import preview is invalid")
     rows = value["rows"]
     errors = value["errors"]
     if not isinstance(rows, list) or not isinstance(errors, list):
         raise sqlite3.DatabaseError("procurement import preview is invalid")
-    return {"rows": rows, "errors": errors}
+    if not isinstance(value.get("lists", []), list):
+        raise sqlite3.DatabaseError("procurement import groups are invalid")
+    return value
 
 
 def _import_row(
@@ -1569,6 +1664,8 @@ def _import_response(row: sqlite3.Row, project_code: str) -> dict[str, object]:
         "revision": row["revision"],
         "expires_at": row["expires_at"],
         "confirmed_list_id": row["confirmed_list_id"],
+        "confirmed_list_ids": preview.get("confirmed_list_ids", [row["confirmed_list_id"]] if row["confirmed_list_id"] is not None else []),
+        "lists": preview.get("lists", []),
         "rows": preview["rows"],
         "errors": preview["errors"],
         "created_at": row["created_at"],

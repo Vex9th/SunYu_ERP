@@ -2,6 +2,7 @@ import type { ActivityTracked } from '../types'
 import type { DecimalString, ISODate, ISODateTime, MoneyCents } from './contracts'
 
 export type WorkerPayBasis = 'daily' | 'hourly'
+export type LaborWorkType = 'regular' | 'night_shift' | 'business_trip'
 export type WorkerStatus = 'active' | 'inactive'
 export type CrewAssignmentStatus = 'planned' | 'active' | 'completed' | 'cancelled'
 export type AttendanceStatus = 'present' | 'absent' | 'leave'
@@ -38,11 +39,16 @@ export interface DemoCrewAssignmentViewModel extends ActivityTracked {
   scheduled_end_on: ISODate
   pay_basis: WorkerPayBasis
   rate_cents: MoneyCents
+  night_shift_rate_cents?: MoneyCents | null
+  business_trip_rate_cents?: MoneyCents | null
   notes: string | null
   status: CrewAssignmentStatus
 }
 
 export interface DemoLaborEntryViewModel extends ActivityTracked {
+  worker_id?: number
+  worker_name?: string
+  work_type?: LaborWorkType
   pay_basis?: WorkerPayBasis
   rate_cents?: MoneyCents
   revision?: number | null
@@ -61,6 +67,7 @@ export interface DemoLaborEntryViewModel extends ActivityTracked {
 }
 
 export interface LaborEntryBatchItemInput {
+  work_type?: LaborWorkType
   expected_revision?: number | null
   assignment_id: number
   attendance_status: AttendanceStatus
@@ -176,10 +183,12 @@ export interface CrewAssignmentInput {
   scheduled_end_on: ISODate
   pay_basis: WorkerPayBasis
   rate_cents: MoneyCents
+  night_shift_rate_cents?: MoneyCents | null
+  business_trip_rate_cents?: MoneyCents | null
   notes: string | null
 }
 
-export type LaborEntryUpdateInput = LaborEntryBatchItemInput & { work_date: ISODate }
+export type LaborEntryUpdateInput = LaborEntryBatchItemInput & { work_date: ISODate; rate_cents?: MoneyCents }
 export type SiteDailyReportInput = Omit<
   DemoSiteDailyReportViewModel,
   'status' | 'versions' | 'events' | 'revision'

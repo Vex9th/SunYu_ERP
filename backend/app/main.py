@@ -36,6 +36,7 @@ from backend.app.features.operation_history import (
     bind_backup_actor,
     create_operation_history_router,
 )
+from backend.app.features.payroll import create_payroll_router
 from backend.app.features.procurement import create_procurement_router
 from backend.app.features.procurement_extensions import (
     create_procurement_extensions_router,
@@ -95,8 +96,9 @@ def _is_frontend_navigation(_path: str, scope: Scope) -> bool:
                 "/inventory",
                 "/settings",
                 "/accounts",
+                "/payroll",
             }
-            or url_path.startswith("/projects/")
+            or url_path.startswith(("/projects/", "/payroll/workers/"))
         )
     )
 
@@ -274,6 +276,7 @@ def create_app(
     )
     include_router(create_inventory_router(get_connection, get_settings))
     include_router(create_workforce_router(get_connection, get_settings))
+    include_router(create_payroll_router(get_connection, get_settings))
     include_router(
         create_site_operations_router(get_connection, get_settings)
     )
