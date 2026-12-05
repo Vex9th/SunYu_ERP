@@ -362,13 +362,18 @@ func (c *lanzouClient) resolve(ctx context.Context, id string) (string, error) {
 	if address == "" {
 		if m := jsURL.FindSubmatch(page); m != nil {
 			address = string(m[1])
-			if strings.HasPrefix(address, "/ajaxm.php") {
+			relative, parseErr := url.Parse(address)
+			if parseErr == nil && relative.Scheme == "" && relative.Host == "" &&
+				(relative.Path == "/ajaxm.php" || relative.Path == "/ajaxfiles.php") {
 				address = lanzouOrigin + address
 			}
 		}
 	}
 	u, _ := url.Parse(address)
-	if u == nil || !lanzouURL(address) || (u.Path != "/ajaxfile.php" && u.Path != "/ajaxm.php") || form.Get("action") != "downprocess" {
+	// 新模板的复数接口只接受原分享域名，不扩大下载节点的接口权限。
+	validAPI := u != nil && (u.Path == "/ajaxfile.php" || u.Path == "/ajaxm.php" ||
+		u.Path == "/ajaxfiles.php" && u.Host == "urldown.lanzouw.com")
+	if !validAPI || !lanzouURL(address) || form.Get("action") != "downprocess" {
 		return "", errors.New("蓝奏解析接口已变化")
 	}
 	b, err := c.text(ctx, address, form)

@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
@@ -69,6 +70,91 @@ func TestLanzouParsesDynamicFolderAndDownloadWithoutGitHub(t *testing.T) {
 	got, err := c.latest(context.Background())
 	if err != nil || got.manifest.Version != m.Version || got.archiveID != "ipackage" || calls != 6 {
 		t.Fatal(got, err, calls)
+	}
+}
+
+func TestLanzouResolveCurrentRelativeAPI(t *testing.T) {
+	for _, endpoint := range []string{"/ajaxfiles.php?file=42", "/ajaxm.php?file=42"} {
+		t.Run(endpoint, func(t *testing.T) {
+			calls := 0
+			c := newLanzouClient(transportFunc(func(r *http.Request) (*http.Response, error) {
+				calls++
+				var body string
+				switch r.URL.Path {
+				case "/ifile":
+					body = `<iframe src="/fn?fixture"></iframe>`
+				case "/fn":
+					// 当前公开模板没有 domain1；只保留合成字面参数。
+					body = fmt.Sprintf(`var ajaxdata='nonce';var wp_sign='fresh';
+					$.ajax({url:'%s',data:{'action':'downprocess','websignkey':ajaxdata,'signs':ajaxdata,'sign':wp_sign,'websign':'','kd':kdns,'ves':1}})`, endpoint)
+				case "/ajaxfiles.php", "/ajaxm.php":
+					if r.Method != http.MethodPost || r.URL.Scheme != "https" || r.URL.Host != "urldown.lanzouw.com" || r.URL.RawQuery != "file=42" {
+						t.Fatal("unexpected API request", r.Method, r.URL)
+					}
+					if err := r.ParseForm(); err != nil {
+						t.Fatal(err)
+					}
+					want := map[string]string{"action": "downprocess", "websignkey": "nonce", "signs": "nonce", "sign": "fresh", "websign": "", "kd": "1", "ves": "1"}
+					if len(r.PostForm) != len(want) {
+						t.Fatal(r.PostForm)
+					}
+					for key, value := range want {
+						if r.PostForm.Get(key) != value {
+							t.Fatal(key, r.PostForm)
+						}
+					}
+					body = `{"zt":1,"dom":"https://developer4.lanrar.com","url":"fixture-download"}`
+				default:
+					t.Fatal("unexpected request", r.URL)
+				}
+				return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body))}, nil
+			}))
+			got, err := c.resolve(context.Background(), "ifile")
+			if err != nil || got != "https://developer4.lanrar.com/file/fixture-download" || calls != 3 {
+				t.Fatal(got, err, calls)
+			}
+		})
+	}
+}
+
+func TestLanzouResolveRejectsInvalidCurrentAPI(t *testing.T) {
+	for _, tc := range []struct {
+		name, endpoint, action, downloadHost string
+		apiRequested                         bool
+	}{
+		{"foreign host", "https://evil.test/ajaxfiles.php", "downprocess", "", false},
+		{"trusted foreign host", "https://apifile.woozooo.com/ajaxfiles.php", "downprocess", "", false},
+		{"download host", "https://developer4.lanrar.com/ajaxfiles.php", "downprocess", "", false},
+		{"plaintext", "http://urldown.lanzouw.com/ajaxfiles.php", "downprocess", "", false},
+		{"network relative", "//evil.test/ajaxfiles.php", "downprocess", "", false},
+		{"similar path", "/ajaxfiles.php/extra", "downprocess", "", false},
+		{"unknown path", "/other.php", "downprocess", "", false},
+		{"wrong action", "/ajaxfiles.php?file=42", "upload", "", false},
+		{"foreign download", "/ajaxfiles.php?file=42", "downprocess", "https://evil.test", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			apiRequested := false
+			c := newLanzouClient(transportFunc(func(r *http.Request) (*http.Response, error) {
+				var body string
+				switch r.URL.Path {
+				case "/ifile":
+					body = `<iframe src="/fn?fixture"></iframe>`
+				case "/fn":
+					body = fmt.Sprintf(`$.ajax({url:'%s',data:{'action':'%s','sign':'fixture'}})`, tc.endpoint, tc.action)
+				default:
+					apiRequested = true
+					if !tc.apiRequested {
+						t.Fatal("unsafe API request escaped validation", r.URL)
+					}
+					body = fmt.Sprintf(`{"zt":1,"dom":%q,"url":"fixture"}`, tc.downloadHost)
+				}
+				return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body))}, nil
+			}))
+			got, err := c.resolve(context.Background(), "ifile")
+			if err == nil || got != "" || apiRequested != tc.apiRequested {
+				t.Fatal(got, err, apiRequested)
+			}
+		})
 	}
 }
 

@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import json
+import sqlite3
 import time
 from pathlib import Path
 
@@ -28,27 +29,27 @@ def release(tag):
 
 
 def test_build_requires_source_version_and_current_verified_baseline(targeted):
-    assert targeted.validate_request('build', 'v1.2.16', '1.2.16', release('v1.2.15')) == '1.2.16'
+    assert targeted.validate_request('build', 'v1.2.17', '1.2.17', release('v1.2.16')) == '1.2.17'
     with pytest.raises(ValueError, match='源码'):
-        targeted.validate_request('build', 'v1.2.16', '1.2.15', release('v1.2.15'))
+        targeted.validate_request('build', 'v1.2.17', '1.2.16', release('v1.2.16'))
     with pytest.raises(ValueError, match='latest'):
-        targeted.validate_request('build', 'v1.2.16', '1.2.16', release('v1.2.14'))
+        targeted.validate_request('build', 'v1.2.17', '1.2.17', release('v1.2.14'))
 
 
-@pytest.mark.parametrize('mode,tag', [('publish', 'v1.2.16'), ('build', '1.2.16'),
-                                      ('build', 'v1.2.16;exit'), ('online', '../v1.2.16')])
+@pytest.mark.parametrize('mode,tag', [('publish', 'v1.2.17'), ('build', '1.2.17'),
+                                      ('build', 'v1.2.17;exit'), ('online', '../v1.2.17')])
 def test_untrusted_mode_or_tag_cannot_select_a_command(targeted, mode, tag):
     with pytest.raises(ValueError):
-        targeted.validate_request(mode, tag, '1.2.16', release('v1.2.15'))
+        targeted.validate_request(mode, tag, '1.2.17', release('v1.2.16'))
 
 
 def test_online_accepts_only_complete_published_current_version(targeted):
-    assert targeted.validate_request('online', 'v1.2.16', '1.2.16', release('v1.2.16')) == '1.2.16'
-    for bad in ({**release('v1.2.16'), 'draft': True},
-                {**release('v1.2.16'), 'prerelease': True},
-                {**release('v1.2.16'), 'assets': []}, release('v1.2.15')):
+    assert targeted.validate_request('online', 'v1.2.17', '1.2.17', release('v1.2.17')) == '1.2.17'
+    for bad in ({**release('v1.2.17'), 'draft': True},
+                {**release('v1.2.17'), 'prerelease': True},
+                {**release('v1.2.17'), 'assets': []}, release('v1.2.16')):
         with pytest.raises(ValueError):
-            targeted.validate_request('online', 'v1.2.16', '1.2.16', bad)
+            targeted.validate_request('online', 'v1.2.17', '1.2.17', bad)
 
 
 def test_baseline_checksum_is_mandatory(targeted, tmp_path, monkeypatch):
@@ -74,7 +75,7 @@ def test_downloaded_artifact_must_match_original_inventory(targeted, tmp_path):
     returned = tmp_path / 'returned'
     returned.mkdir()
     (returned / 'sourcehash.json').write_bytes(b'abc')
-    manifest = {'version': '1.2.16', 'files': {
+    manifest = {'version': '1.2.17', 'files': {
         'sourcehash.json': 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad'}}
     (returned / 'artifact-manifest.json').write_text(json.dumps(manifest))
     targeted.verify_returned_artifact(returned, manifest)
@@ -90,19 +91,19 @@ def test_downloaded_artifact_must_match_original_inventory(targeted, tmp_path):
 def test_downloaded_manifest_cannot_rewrite_expected_hashes(targeted, tmp_path):
     returned = tmp_path / 'returned'
     returned.mkdir()
-    (returned / 'artifact-manifest.json').write_text('{"version":"1.2.16","files":{}}')
+    (returned / 'artifact-manifest.json').write_text('{"version":"1.2.17","files":{}}')
     with pytest.raises(ValueError, match='清单'):
-        targeted.verify_returned_artifact(returned, {'version': '1.2.16', 'files': {'sourcehash.json': 'a'*64}})
+        targeted.verify_returned_artifact(returned, {'version': '1.2.17', 'files': {'sourcehash.json': 'a'*64}})
 
 
 @pytest.fixture
 def artifact_return(targeted, tmp_path, monkeypatch):
     batch = tmp_path / 'batch'
-    targeted.register_batch(batch, '1.2.16')
+    targeted.register_batch(batch, '1.2.17')
     (batch / 'verification').mkdir()
-    (batch / 'verification/inputs.json').write_text('{"version":"1.2.16"}')
+    (batch / 'verification/inputs.json').write_text('{"version":"1.2.17"}')
     (batch / 'artifact').mkdir()
-    manifest = {'version': '1.2.16', 'files': {
+    manifest = {'version': '1.2.17', 'files': {
         'sourcehash.json': 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad'}}
     (batch / 'artifact/artifact-manifest.json').write_text(json.dumps(manifest))
     elapsed = [0.0]
@@ -166,3 +167,69 @@ def test_artifact_index_retry_stops_within_30_seconds(targeted, artifact_return,
         targeted.verify_return(batch, 'candidate', '123')
     assert len(calls) > 1 and 0 < elapsed[0] <= 30
     assert not (batch / 'verification/artifact-receipt.json').exists()
+
+
+@pytest.fixture
+def feature_verifier():
+    spec = importlib.util.spec_from_file_location('verify_feature_release', SCRIPTS / 'verify_feature_release.py')
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.fixture
+def existing_feature_database(feature_verifier, tmp_path):
+    database = tmp_path / 'baseline.sqlite'
+    with sqlite3.connect(database) as connection:
+        connection.executescript("""
+            CREATE TABLE crew_assignments (id INTEGER PRIMARY KEY, rate_cents INTEGER);
+            INSERT INTO crew_assignments VALUES (1, 30000);
+            CREATE TABLE labor_entries (id INTEGER PRIMARY KEY, cost_cents INTEGER);
+            INSERT INTO labor_entries VALUES (1, 15000);
+            CREATE TABLE procurement_lines (id INTEGER PRIMARY KEY, confirmation_status TEXT, unit_cost_cents INTEGER);
+            INSERT INTO procurement_lines VALUES (1, 'confirmed', 1000), (2, 'draft', 2135);
+            CREATE TABLE accounts (id INTEGER PRIMARY KEY);
+            INSERT INTO accounts VALUES (1);
+            CREATE TABLE operation_events (id INTEGER PRIMARY KEY);
+            INSERT INTO operation_events VALUES (1);
+            CREATE TABLE procurement_line_order_references (id INTEGER PRIMARY KEY);
+            INSERT INTO procurement_line_order_references VALUES (1);
+            CREATE TABLE schema_migrations (version TEXT PRIMARY KEY);
+            INSERT INTO schema_migrations VALUES ('030_labor_work_types'), ('031_payroll');
+            CREATE TABLE payroll_payments (id INTEGER PRIMARY KEY, amount_cents INTEGER);
+            INSERT INTO payroll_payments VALUES (1, 45000), (2, 50000);
+            CREATE TABLE payroll_payment_projects (id INTEGER PRIMARY KEY);
+            INSERT INTO payroll_payment_projects VALUES (1);
+            CREATE TABLE payroll_payment_allocations (id INTEGER PRIMARY KEY, amount_cents INTEGER);
+            INSERT INTO payroll_payment_allocations VALUES (1, 20000), (2, 30000);
+        """)
+    return database, feature_verifier.snapshot(database)
+
+
+def test_no_migration_preserves_existing_payroll_and_draft_imports(feature_verifier, existing_feature_database):
+    database, before = existing_feature_database
+    compared = feature_verifier.migrated(before, feature_verifier.snapshot(database))
+    assert compared['payroll_payments']['rows'] == 2
+    assert compared['procurement_lines']['rows'] == 2
+
+
+@pytest.mark.parametrize('change', [
+    "UPDATE procurement_lines SET confirmation_status='confirmed' WHERE id=2",
+    "UPDATE labor_entries SET cost_cents=0 WHERE id=1",
+    "UPDATE payroll_payments SET amount_cents=0 WHERE id=2",
+])
+def test_no_migration_still_rejects_changed_old_business_rows(feature_verifier, existing_feature_database, change):
+    database, before = existing_feature_database
+    with sqlite3.connect(database) as connection:
+        connection.execute(change)
+    with pytest.raises(AssertionError):
+        feature_verifier.migrated(before, feature_verifier.snapshot(database))
+
+
+@pytest.mark.parametrize('logs,expected', [
+    ('正在从蓝奏检查正式版本\n当前已是最新版本', 'parsed'),
+    ('正在从蓝奏检查正式版本\n蓝奏检查失败，回退 GitHub：网络不可达', 'fallback'),
+    ('当前已是最新版本', 'unknown'),
+])
+def test_current_updater_mirror_result_uses_only_its_own_check_logs(feature_verifier, logs, expected):
+    assert feature_verifier.mirror_check_result(logs) == expected

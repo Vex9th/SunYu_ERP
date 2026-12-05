@@ -1,4 +1,4 @@
-"""v1.2.16：隔离 Windows 成品旧库升级、采购复用、工资结算及真实分发验证。"""
+"""v1.2.17：隔离 Windows 成品升级、既有采购工资数据保留及真实分发验证。"""
 from __future__ import annotations
 
 import argparse
@@ -18,16 +18,12 @@ from pathlib import Path
 import httpx
 from openpyxl import load_workbook
 
-VERSION = "1.2.16"
-BASELINE = "1.2.15"
-BASELINE_SHA = "f25b3c41e795184ea896a87242c24e3b23b084477c0f4fb9c7229b3732993fae"
-MIGRATIONS = {"030_labor_work_types", "031_payroll"}
-NEW_TABLES = {"payroll_payments", "payroll_payment_projects", "payroll_payment_allocations"}
-NEW_COLUMNS = {
-    "crew_assignments": [("night_shift_rate_cents", "INTEGER", 0, None, 0),
-                         ("business_trip_rate_cents", "INTEGER", 0, None, 0)],
-    "labor_entries": [("work_type", "TEXT", 1, "'regular'", 0)],
-}
+VERSION = "1.2.17"
+BASELINE = "1.2.16"
+BASELINE_SHA = "0a6c7a41cbea88b0cd30962a48bdbfe8452005989ff0155675983d5366f80c59"
+MIGRATIONS = set()
+NEW_TABLES = set()
+NEW_COLUMNS = {}
 
 
 def snapshot(path):
@@ -76,9 +72,9 @@ def migrated(before, after):
                           "after_original_columns_sha256": rows_hash(projected)}
     assert all(after[table]["rows"] == [] for table in NEW_TABLES)
     assert before["crew_assignments"]["rows"] and before["labor_entries"]["rows"]
-    lines = after["procurement_lines"]
-    assert lines["rows"]
-    assert all(row[lines["columns"].index("confirmation_status")] == "confirmed" for row in lines["rows"])
+    # 草稿和已确认行均为旧业务事实，已由上面的逐旧列投影完整核对。
+    assert before["procurement_lines"]["rows"]
+    assert before["payroll_payments"]["rows"] and before["payroll_payment_allocations"]["rows"]
     assert after["accounts"]["rows"] and after["operation_events"]["rows"]
     assert after["procurement_line_order_references"]["rows"]
     return details
@@ -112,7 +108,7 @@ def api_job(h, helpers, action, phase):
 
 
 def seed_legacy_labor(h):
-    """让 030 迁移校验覆盖非空旧工价、工时和人工成本。"""
+    """保证升级前已有非空工价、工时和人工成本快照。"""
     worker = write(h.client, "POST", "/api/workers", {
         "name": "升级前合成施工员", "phone": None, "notes": "历史工资快照保留"}, 201)
     base = "/api/projects/RELEASE-SMOKE"
@@ -357,6 +353,15 @@ def seed_old_group(h):
     h.workflow_project = project
 
 
+def mirror_check_result(logs):
+    """仅解释一次已成功结束的检查日志，不将旧更新器回退混入新检查。"""
+    if "蓝奏检查失败" in logs or "蓝奏暂不可用" in logs:
+        return "fallback"
+    if "正在从蓝奏检查正式版本" in logs:
+        return "parsed"
+    return "unknown"
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("source", "output", "candidate", "baseline"):
@@ -375,7 +380,7 @@ def main():
     assert args.output.resolve().is_relative_to(batch) and args.output.resolve().relative_to(batch).parts[0] in {"candidate", "validation"}
     helpers = runpy.run_path(str(args.source / ".github/scripts/singlefile_upgrade_smoke.py"))
     h = helpers["Harness"](args)
-    h.report.update(source="isolated synthetic 1.2.15 -> 1.2.16 upgrade", full_regression_run=False,
+    h.report.update(source=f"isolated synthetic {BASELINE} -> {VERSION} upgrade", full_regression_run=False,
                     network_mode="controlled local candidate" if args.offline else "direct public distribution")
     try:
         manifest_path = args.candidate / "update-manifest-singlefile.json"
@@ -409,11 +414,12 @@ def main():
         h.cookie = dict(h.client.cookies)
         seed_old_group(h)
         seed_legacy_labor(h)
+        feature_snapshot = new_features(h)
         (h.root / ".updates").mkdir(exist_ok=True)
         (h.root / ".updates/customer-note.txt").write_text("preserve unknown file")
         db = h.root / "客户数据/DATA/iapm.sqlite"
         before = snapshot(db)
-        h.checked("official 1.2.15 starts with synthetic procurement/payment/invoice/receipt/ledger and attachment")
+        h.checked(f"official {BASELINE} starts with existing payroll/opening/payment/imported draft lists, procurement ledger and attachment")
         if args.offline:
             h.test_updater = args.test_updater.resolve()
             shutil.copyfile(h.test_updater, h.root / "update.exe")
@@ -437,7 +443,11 @@ def main():
         h.report["config_sha256"] = hashlib.sha256(h.config).hexdigest()
         h.report["attachment_sha256"] = hashlib.sha256(h.attachment).hexdigest()
         h.checked("upgrade preserves all old table columns/rows, money, inventory, config and attachment; existing owner login, accounts, workgroups and old grants remain intact")
-        feature_snapshot = new_features(h)
+        assert {path: get(h.client, path) for path in feature_snapshot} == feature_snapshot
+        h.report["feature_upgrade_preserved"] = True
+        h.report["feature_api_before_sha256"] = hashlib.sha256(
+            json.dumps(feature_snapshot, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
+        h.checked("existing payroll, opening/payment allocations, imported draft lists and audit API snapshots are unchanged after upgrade")
         stable = snapshot(db)
         h.stop_service()
         h.spawn(h.root / "SunYu_ERP.exe", [], "restart")
@@ -475,17 +485,40 @@ def main():
         assert duplicate.wait(timeout=30) == 0 and h.health(VERSION)["pid"] == health["pid"]
         h.checked("restart preserves complete database and feature API snapshots; packaged HTML/JS/CSS load; duplicate EXE does not start another service")
         if not args.offline:
+            paths = [*(h.root / ".updates/logs").glob("*"), h.root / ".updates/updater.log"]
+            before_check_logs = {p: p.read_bytes() for p in paths if p.is_file()}
+            upgrade_logs = "\n".join(content.decode("utf-8", errors="replace")
+                                     for content in before_check_logs.values())
+            assert "正在从蓝奏检查正式版本" in upgrade_logs
+            used_mirror = "正在从蓝奏下载并校验" in upgrade_logs and "蓝奏下载未完成" not in upgrade_logs
+            fallback = "蓝奏暂不可用" in upgrade_logs or "蓝奏下载未完成" in upgrade_logs
+            h.report["distribution_channel"] = "lanzou" if used_mirror else "github" if fallback else "unknown"
+            h.report["upgrade_updater_version"] = BASELINE
+            h.report["mirror_path_verified"] = used_mirror
+            h.report["distribution_fallback_observed"] = fallback
             check = api_job(h, helpers, "check", "idle")
             assert check["current_version"] == check["latest_version"] == VERSION and not check["error"]
             paths = [*(h.root / ".updates/logs").glob("*"), h.root / ".updates/updater.log"]
-            logs = "\n".join(p.read_text("utf-8", errors="replace") for p in paths if p.is_file())
-            assert "正在从蓝奏检查正式版本" in logs
-            used_mirror = "正在从蓝奏下载并校验" in logs and "蓝奏下载未完成" not in logs
-            h.report["distribution_channel"] = "lanzou" if used_mirror else "github"
-            h.report["mirror_path_verified"] = used_mirror
-            h.report["distribution_fallback_observed"] = (
-                "蓝奏暂不可用" in logs or "蓝奏下载未完成" in logs)
-            h.checked("original production updater installs the real published version; new production updater reports current version; actual distribution channel is recorded")
+            current_check_parts = []
+            complete_logs = True
+            for path in paths:
+                if not path.is_file():
+                    continue
+                current = path.read_bytes()
+                previous = before_check_logs.get(path, b"")
+                if not current.startswith(previous):
+                    complete_logs = False
+                    continue
+                current_check_parts.append(current[len(previous):].decode("utf-8", errors="replace"))
+            current_check_logs = "\n".join(current_check_parts)
+            (h.output / "new-updater-check.log").write_text(current_check_logs, encoding="utf-8")
+            h.report["current_updater_mirror_check"] = {
+                "version": VERSION,
+                "status": mirror_check_result(current_check_logs) if complete_logs else "unknown",
+                "archive_download_verified": False,
+                "note": "本次只检查蓝奏清单；新更新器整包蓝奏下载及生产 EXE 哈希另由本机验证",
+            }
+            h.checked("original updater installs published package via the recorded channel; new updater check has separate manifest evidence and does not claim an unperformed archive download")
         h.report.update(status="passed", archive_sha256=helpers["digest"](archive),
                         main_sha256=manifest["files"]["SunYu_ERP.exe"], updater_sha256=manifest["files"]["update.exe"])
     except BaseException as error:

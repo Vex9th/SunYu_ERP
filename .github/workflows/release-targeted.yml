@@ -11,7 +11,7 @@ run-name: Windows targeted ${{ inputs.mode }} ${{ inputs.version }}
         default: build
         required: true
       version:
-        description: '版本标签，必须与当前源码一致，例如 v1.2.16'
+        description: '版本标签，必须与当前源码一致，例如 v1.2.17'
         type: string
         required: true
 
@@ -78,7 +78,7 @@ jobs:
         if: inputs.mode == 'build'
         working-directory: updater
         run: |
-          go test ./... -count=1 -run '^(TestSuccessfulUpdatePreservesDataAndSelfUpdates|TestFailedMigrationRestoresProgramDatabaseAndConfig|TestArchiveRejectsUnexpectedAndProtectedPayload|TestArchiveHashFailureDoesNotPublishApplication|TestOnlyTwoExecutablesAreStaged|TestRejectsForeignManifestAndDowngrade|TestUpdaterLockExcludesRepeatedClicks|TestStateReadersPermitAtomicReplacementAndRetainSnapshot|TestTerminatedOwnedProcessCanBeRecheckedSafely|TestExitedProcessAccessDeniedIsNotAnInstallationBlocker)$' 2>&1 | Tee-Object -FilePath "$env:TARGETED_BATCH/verification/updater-targeted.log"
+          go test ./... -count=1 -run '^(TestLanzouResolveCurrentRelativeAPI|TestLanzouResolveRejectsInvalidCurrentAPI|TestSuccessfulUpdatePreservesDataAndSelfUpdates|TestFailedMigrationRestoresProgramDatabaseAndConfig|TestArchiveRejectsUnexpectedAndProtectedPayload|TestArchiveHashFailureDoesNotPublishApplication|TestOnlyTwoExecutablesAreStaged|TestRejectsForeignManifestAndDowngrade|TestUpdaterLockExcludesRepeatedClicks|TestStateReadersPermitAtomicReplacementAndRetainSnapshot|TestTerminatedOwnedProcessCanBeRecheckedSafely|TestExitedProcessAccessDeniedIsNotAnInstallationBlocker)$' 2>&1 | Tee-Object -FilePath "$env:TARGETED_BATCH/verification/updater-targeted.log"
           if ($LASTEXITCODE -ne 0) { throw 'Targeted updater checks failed' }
 
       - name: Build production updater and isolated test driver

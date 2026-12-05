@@ -18,8 +18,8 @@ from publish_lanzou import prepare as verify_package
 from release_cleanup import MARKER, checked_batch, register_batch
 
 PROJECT = Path(__file__).resolve().parents[2]
-BASELINE_TAG = 'v1.2.15'
-BASELINE_SHA256 = 'f25b3c41e795184ea896a87242c24e3b23b084477c0f4fb9c7229b3732993fae'
+BASELINE_TAG = 'v1.2.16'
+BASELINE_SHA256 = '0a6c7a41cbea88b0cd30962a48bdbfe8452005989ff0155675983d5366f80c59'
 TAG = re.compile(r'v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)')
 
 
@@ -55,7 +55,7 @@ def validate_request(mode: str, tag: str, source_version: str, latest: dict) -> 
 
 def verify_baseline(path: Path) -> None:
     if digest(path) != BASELINE_SHA256:
-        raise ValueError('v1.2.15 基线 SHA256 与固定值不一致')
+        raise ValueError(f'{BASELINE_TAG} 基线 SHA256 与固定值不一致')
 
 
 def gh_json(path: str) -> dict:
