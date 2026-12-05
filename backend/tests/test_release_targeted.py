@@ -60,6 +60,15 @@ def test_baseline_checksum_is_mandatory(targeted, tmp_path, monkeypatch):
         targeted.verify_baseline(archive)
 
 
+def test_github_json_uses_utf8_for_chinese_release_notes(targeted, monkeypatch):
+    def output(command, **options):
+        assert options.get('encoding') == 'utf-8'
+        return '{"body":"中文正式版与升级说明"}'
+
+    monkeypatch.setattr(targeted.subprocess, 'check_output', output)
+    assert targeted.gh_json('repos/example/releases/latest')['body'] == '中文正式版与升级说明'
+
+
 def test_downloaded_artifact_must_match_original_inventory(targeted, tmp_path):
     returned = tmp_path / 'returned'
     returned.mkdir()

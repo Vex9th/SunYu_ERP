@@ -57,11 +57,11 @@ def verify_baseline(path: Path) -> None:
 
 
 def gh_json(path: str) -> dict:
-    return json.loads(subprocess.check_output(['gh', 'api', path], text=True, timeout=60))
+    return json.loads(subprocess.check_output(['gh', 'api', path], encoding='utf-8', timeout=60))
 
 
 def git(*args: str) -> str:
-    return subprocess.check_output(['git', *args], cwd=PROJECT, text=True, timeout=60).strip()
+    return subprocess.check_output(['git', *args], cwd=PROJECT, encoding='utf-8', timeout=60).strip()
 
 
 def source_snapshot(batch: Path) -> dict:

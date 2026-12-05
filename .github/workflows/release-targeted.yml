@@ -35,6 +35,8 @@ jobs:
       CGO_ENABLED: '0'
       GOOS: windows
       GOARCH: amd64
+      PYTHONUTF8: '1'
+      PYTHONIOENCODING: utf-8
     defaults:
       run:
         shell: pwsh
