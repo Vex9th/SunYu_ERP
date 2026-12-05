@@ -1,0 +1,85 @@
+from __future__ import annotations
+
+import hashlib
+import importlib.util
+import json
+from pathlib import Path
+
+import pytest
+
+SCRIPTS = Path(__file__).resolve().parents[2] / '.github' / 'scripts'
+
+
+@pytest.fixture
+def targeted(monkeypatch):
+    monkeypatch.syspath_prepend(str(SCRIPTS))
+    spec = importlib.util.spec_from_file_location('release_targeted', SCRIPTS / 'release_targeted.py')
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def release(tag):
+    return {'tag_name': tag, 'draft': False, 'prerelease': False, 'assets': [
+        {'name': name, 'state': 'uploaded', 'size': 1} for name in (
+            'SunYu_ERP-windows-x64.zip', 'update.exe',
+            'update-manifest-singlefile.json', 'SHA256SUMS.txt')]}
+
+
+def test_build_requires_source_version_and_current_verified_baseline(targeted):
+    assert targeted.validate_request('build', 'v1.2.16', '1.2.16', release('v1.2.15')) == '1.2.16'
+    with pytest.raises(ValueError, match='源码'):
+        targeted.validate_request('build', 'v1.2.16', '1.2.15', release('v1.2.15'))
+    with pytest.raises(ValueError, match='latest'):
+        targeted.validate_request('build', 'v1.2.16', '1.2.16', release('v1.2.14'))
+
+
+@pytest.mark.parametrize('mode,tag', [('publish', 'v1.2.16'), ('build', '1.2.16'),
+                                      ('build', 'v1.2.16;exit'), ('online', '../v1.2.16')])
+def test_untrusted_mode_or_tag_cannot_select_a_command(targeted, mode, tag):
+    with pytest.raises(ValueError):
+        targeted.validate_request(mode, tag, '1.2.16', release('v1.2.15'))
+
+
+def test_online_accepts_only_complete_published_current_version(targeted):
+    assert targeted.validate_request('online', 'v1.2.16', '1.2.16', release('v1.2.16')) == '1.2.16'
+    for bad in ({**release('v1.2.16'), 'draft': True},
+                {**release('v1.2.16'), 'prerelease': True},
+                {**release('v1.2.16'), 'assets': []}, release('v1.2.15')):
+        with pytest.raises(ValueError):
+            targeted.validate_request('online', 'v1.2.16', '1.2.16', bad)
+
+
+def test_baseline_checksum_is_mandatory(targeted, tmp_path, monkeypatch):
+    archive = tmp_path / 'baseline.zip'
+    archive.write_bytes(b'known baseline')
+    monkeypatch.setattr(targeted, 'BASELINE_SHA256', hashlib.sha256(b'known baseline').hexdigest())
+    targeted.verify_baseline(archive)
+    archive.write_bytes(b'changed baseline')
+    with pytest.raises(ValueError, match='SHA256'):
+        targeted.verify_baseline(archive)
+
+
+def test_downloaded_artifact_must_match_original_inventory(targeted, tmp_path):
+    returned = tmp_path / 'returned'
+    returned.mkdir()
+    (returned / 'sourcehash.json').write_bytes(b'abc')
+    manifest = {'version': '1.2.16', 'files': {
+        'sourcehash.json': 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad'}}
+    (returned / 'artifact-manifest.json').write_text(json.dumps(manifest))
+    targeted.verify_returned_artifact(returned, manifest)
+    (returned / 'sourcehash.json').write_bytes(b'changed')
+    with pytest.raises(ValueError, match='SHA256'):
+        targeted.verify_returned_artifact(returned, manifest)
+    (returned / 'sourcehash.json').write_bytes(b'abc')
+    (returned / 'unexpected.txt').write_text('extra')
+    with pytest.raises(ValueError, match='文件集合'):
+        targeted.verify_returned_artifact(returned, manifest)
+
+
+def test_downloaded_manifest_cannot_rewrite_expected_hashes(targeted, tmp_path):
+    returned = tmp_path / 'returned'
+    returned.mkdir()
+    (returned / 'artifact-manifest.json').write_text('{"version":"1.2.16","files":{}}')
+    with pytest.raises(ValueError, match='清单'):
+        targeted.verify_returned_artifact(returned, {'version': '1.2.16', 'files': {'sourcehash.json': 'a'*64}})

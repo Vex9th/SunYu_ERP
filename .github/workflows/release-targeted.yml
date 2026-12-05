@@ -1,0 +1,170 @@
+name: Windows Targeted Verification
+run-name: Windows targeted ${{ inputs.mode }} ${{ inputs.version }}
+
+'on':
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'build：仅构建并离线验证候选；online：仅验证已发布版本升级'
+        type: choice
+        options: [build, online]
+        default: build
+        required: true
+      version:
+        description: '版本标签，必须与当前源码一致，例如 v1.2.16'
+        type: string
+        required: true
+
+concurrency:
+  group: windows-targeted-${{ inputs.version }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  verify:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RELEASE_MODE: ${{ inputs.mode }}
+      RELEASE_TAG: ${{ inputs.version }}
+      TARGETED_ARTIFACT: SunYu_ERP-targeted-${{ inputs.mode }}-${{ github.run_id }}-${{ github.run_attempt }}
+      CGO_ENABLED: '0'
+      GOOS: windows
+      GOARCH: amd64
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Checkout exact source
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Setup Python x64
+        uses: actions/setup-python@v6
+        with:
+          python-version-file: .python-version
+          architecture: x64
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            requirements-dev.txt
+            requirements-release.txt
+
+      - name: Check source version, latest and pinned baseline; register batch
+        run: |
+          python .github/scripts/release_targeted.py prepare --mode "$env:RELEASE_MODE" --version "$env:RELEASE_TAG" --batch-id "targeted-$env:RELEASE_MODE-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          if ($LASTEXITCODE -ne 0) { throw 'Targeted release preparation failed' }
+
+      - name: Install verification and packaging dependencies
+        run: |
+          python -m pip install --requirement requirements-dev.txt 2>&1 | Tee-Object -FilePath "$env:TARGETED_BATCH/verification/python-dependencies.log"
+          if ($LASTEXITCODE -ne 0) { throw 'Python dependency installation failed' }
+
+      - name: Setup Go for candidate only
+        if: inputs.mode == 'build'
+        uses: actions/setup-go@v6
+        with:
+          go-version-file: updater/go.mod
+          cache: false
+
+      - name: Run targeted updater checks
+        if: inputs.mode == 'build'
+        working-directory: updater
+        run: |
+          go test ./... -count=1 -run '^(TestSuccessfulUpdatePreservesDataAndSelfUpdates|TestFailedMigrationRestoresProgramDatabaseAndConfig|TestArchiveRejectsUnexpectedAndProtectedPayload|TestArchiveHashFailureDoesNotPublishApplication|TestOnlyTwoExecutablesAreStaged|TestRejectsForeignManifestAndDowngrade|TestUpdaterLockExcludesRepeatedClicks|TestStateReadersPermitAtomicReplacementAndRetainSnapshot|TestTerminatedOwnedProcessCanBeRecheckedSafely|TestExitedProcessAccessDeniedIsNotAnInstallationBlocker)$' 2>&1 | Tee-Object -FilePath "$env:TARGETED_BATCH/verification/updater-targeted.log"
+          if ($LASTEXITCODE -ne 0) { throw 'Targeted updater checks failed' }
+
+      - name: Build production updater and isolated test driver
+        if: inputs.mode == 'build'
+        working-directory: updater
+        run: |
+          go build -trimpath -ldflags="-s -w -X main.version=$env:SUNYU_VERSION" -o "$env:TARGETED_BATCH/build/update.exe" . 2>&1 | Tee-Object -FilePath "$env:TARGETED_BATCH/verification/updater-build.log"
+          if ($LASTEXITCODE -ne 0) { throw 'Production updater build failed' }
+          go build -trimpath -tags updatertest -ldflags="-s -w -X main.version=$env:SUNYU_VERSION" -o "$env:TARGETED_BATCH/build/test-driver.exe" . 2>&1 | Tee-Object -FilePath "$env:TARGETED_BATCH/verification/test-driver-build.log"
+          if ($LASTEXITCODE -ne 0) { throw 'Isolated updater driver build failed' }
+
+      - name: Setup Node.js for candidate only
+        if: inputs.mode == 'build'
+        uses: actions/setup-node@v6
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install frontend dependencies
+        if: inputs.mode == 'build'
+        working-directory: frontend
+        run: |
+          npm ci 2>&1 | Tee-Object -FilePath "$env:TARGETED_BATCH/verification/frontend-dependencies.log"
+          if ($LASTEXITCODE -ne 0) { throw 'Frontend dependency installation failed' }
+
+      - name: Type-check frontend
+        if: inputs.mode == 'build'
+        working-directory: frontend
+        run: |
+          npm run typecheck 2>&1 | Tee-Object -FilePath "$env:TARGETED_BATCH/verification/frontend-typecheck.log"
+          if ($LASTEXITCODE -ne 0) { throw 'Frontend type checking failed' }
+
+      - name: Build frontend into the registered source snapshot
+        if: inputs.mode == 'build'
+        working-directory: frontend
+        run: |
+          npm run build -- --outDir "$env:TARGETED_SOURCE/frontend/dist" 2>&1 | Tee-Object -FilePath "$env:TARGETED_BATCH/verification/frontend-build.log"
+          if ($LASTEXITCODE -ne 0) { throw 'Frontend production build failed' }
+
+      - name: Build candidate single-file application
+        if: inputs.mode == 'build'
+        run: |
+          python -m PyInstaller --clean --noconfirm --distpath "$env:TARGETED_BATCH/build" --workpath "$env:TARGETED_BATCH/worktemp/pyinstaller" "$env:TARGETED_SOURCE/SunYu_ERP.spec" 2>&1 | Tee-Object -FilePath "$env:TARGETED_BATCH/verification/pyinstaller.log"
+          if ($LASTEXITCODE -ne 0) { throw 'PyInstaller candidate build failed' }
+          python .github/scripts/package_singlefile.py --version "$env:SUNYU_VERSION" --exe "$env:TARGETED_BATCH/build/SunYu_ERP.exe" --updater "$env:TARGETED_BATCH/build/update.exe" --output "$env:TARGETED_ASSETS" --project-root "$env:TARGETED_SOURCE" 2>&1 | Tee-Object -FilePath "$env:TARGETED_BATCH/verification/package.log"
+          if ($LASTEXITCODE -ne 0) { throw 'Single-file packaging failed' }
+
+      - name: Verify candidate Windows upgrade and feature persistence offline
+        if: inputs.mode == 'build'
+        run: |
+          python .github/scripts/verify_feature_release.py --source "$env:TARGETED_SOURCE" --batch "$env:TARGETED_BATCH" --candidate "$env:TARGETED_ASSETS" --baseline "$env:TARGETED_BATCH/baseline/SunYu_ERP-windows-x64.zip" --output "$env:TARGETED_NATIVE" --version "$env:SUNYU_VERSION" --offline --test-updater "$env:TARGETED_BATCH/build/test-driver.exe" 2>&1 | Tee-Object -FilePath "$env:TARGETED_BATCH/verification/native-verifier.log"
+          if ($LASTEXITCODE -ne 0) { throw 'Offline Windows verification failed' }
+
+      - name: Verify already-published Windows upgrade online without rebuilding
+        if: inputs.mode == 'online'
+        run: |
+          python .github/scripts/verify_feature_release.py --source "$env:TARGETED_SOURCE" --batch "$env:TARGETED_BATCH" --candidate "$env:TARGETED_ASSETS" --baseline "$env:TARGETED_BATCH/baseline/SunYu_ERP-windows-x64.zip" --output "$env:TARGETED_NATIVE" --version "$env:SUNYU_VERSION" 2>&1 | Tee-Object -FilePath "$env:TARGETED_BATCH/verification/native-verifier.log"
+          if ($LASTEXITCODE -ne 0) { throw 'Online Windows verification failed' }
+
+      - name: Validate four assets and collect safe verification reports
+        run: |
+          python .github/scripts/release_targeted.py collect --batch "$env:TARGETED_BATCH"
+          if ($LASTEXITCODE -ne 0) { throw 'Verified artifact collection failed' }
+
+      - name: Upload verified assets, reports and source hashes
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ env.TARGETED_ARTIFACT }}
+          path: ${{ env.TARGETED_BATCH }}/artifact/
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0
+
+      - name: Download artifact and verify transfer before deferred cleanup
+        run: |
+          python .github/scripts/release_targeted.py verify-return --batch "$env:TARGETED_BATCH" --artifact-name "$env:TARGETED_ARTIFACT" --run-id "$env:GITHUB_RUN_ID"
+          if ($LASTEXITCODE -ne 0) { throw 'Artifact transfer verification failed' }
+          '专项流程未执行发布。四附件和原生报告已回下载并核对 SHA256。托管 runner 自动销毁；本地登记批次在正式分发验证后由 release_finish 清理。' | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+
+      - name: Preserve diagnostic and transfer reports on every outcome
+        if: always() && env.TARGETED_BATCH != ''
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ env.TARGETED_ARTIFACT }}-reports
+          path: |
+            ${{ env.TARGETED_BATCH }}/verification/
+            ${{ env.TARGETED_NATIVE }}/*.json
+            ${{ env.TARGETED_NATIVE }}/*.log
+          if-no-files-found: warn
+          retention-days: 14

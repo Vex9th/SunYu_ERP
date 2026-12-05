@@ -85,6 +85,10 @@ mkdir -p dist/releases
 
 登记了 winbuild 时，远端正式包必须与本地及 GitHub 完全一致，并提供该批次原生验证报告；未使用 winbuild 时省略两个 `--remote-*` 参数。GitHub 托管 runner 无法访问 Mac 或内网 winbuild，所以本机收尾命令需要保持运行；关闭终端或网络中断后可以重跑同一个 `actions` 命令，不必重建包。
 
+**仅做相关验证、且 winbuild 不可用时**，可手动运行 `Windows Targeted Verification`。`build` 模式构建候选包并验证 Windows 旧库升级和本次功能，不创建 Release；候选通过后发布同一份四附件，再用 `online` 模式下载正式包验证真实检查更新及一键升级，禁止重新打包。两种模式均留存源提交、文件哈希、原生报告和 artifact 回下载记录。当前专项明确绑定 v1.2.15 → v1.2.16 及 030/031 迁移；后续版本需同步调整验证范围和固定基线。
+
+专项 artifact 回传到已登记本地批次后，使用 `release_finish.py finish`，传入 `--assets` 和两份 `--native-report`，继续核验 GitHub、蓝奏并自动清理。它不使用仅支持完整 `Windows Release` 的 `actions` 入口。GitHub 临时执行机随任务结束销毁，不访问原构建机或客户数据。
+
 **使用现有本地/构建机发布脚本**时，通过 `run` 包裹实际的完整发布命令：
 
 ```bash
