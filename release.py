@@ -89,7 +89,13 @@ def run_server(paths: RuntimePaths) -> None:
         host = {"0.0.0.0": "127.0.0.1", "::": "::1"}.get(settings.host, settings.host)
         if ":" in host:
             host = f"[{host}]"
-        print(f"服务已在运行，请访问 http://{host}:{settings.port}；此次不会重复启动。")
+        url = f"http://{host}:{settings.port}"
+        try:
+            print(f"服务已在运行，请访问 {url}；此次不会重复启动。")
+        except UnicodeEncodeError:
+            # 重定向输出可能使用非中文代码页，提示失败不应使正常重复启动报错。
+            ascii_url = url.encode("ascii", errors="backslashreplace").decode("ascii")
+            print(f"Service already running at {ascii_url}; duplicate launch skipped.")
     finally:
         if manager.enabled:
             runtime.close()

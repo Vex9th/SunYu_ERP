@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import io
 import json
 import re
 import runpy
@@ -163,8 +164,9 @@ def test_run_server_reads_host_and_port_without_starting_real_server(
     }
 
 
+@pytest.mark.parametrize("encoding", ["utf-8", "cp1252"])
 def test_duplicate_server_exits_cleanly_and_keeps_original_runtime(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, encoding: str,
 ) -> None:
     from backend.app.core.update_runtime import UpdateRuntime
     from backend.app.features.updates import UpdateManager
@@ -186,10 +188,18 @@ def test_duplicate_server_exits_cleanly_and_keeps_original_runtime(
     original.start()
     try:
         before = (original_manager.directory / "runtime.json").read_bytes()
-        release.run_server(paths)
+        buffer = io.BytesIO()
+        with io.TextIOWrapper(buffer, encoding=encoding, errors="strict") as stdout:
+            with monkeypatch.context() as output_patch:
+                output_patch.setattr(release.sys, "stdout", stdout)
+                release.run_server(paths)
+            stdout.flush()
+            message = buffer.getvalue().decode(encoding)
         assert runs == []
         assert (original_manager.directory / "runtime.json").read_bytes() == before
-        assert "http://127.0.0.1:9123" in capsys.readouterr().out
+        assert "http://127.0.0.1:9123" in message
+        if encoding == "utf-8":
+            assert "服务已在运行" in message
     finally:
         original.close()
 
