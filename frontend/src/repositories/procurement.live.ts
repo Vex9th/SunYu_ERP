@@ -26,6 +26,8 @@ import type {
   ProcurementOverviewDto,
   PurchaseOrderDto,
   PurchaseOrderInput,
+  PurchaseOrderPaymentStatus,
+  PurchaseOrderInvoiceStatus,
 } from '../domain/operations-api'
 import type { PurchaseOrderStatus } from '../domain/procurement'
 import type {
@@ -50,6 +52,8 @@ import {
 
 export interface PurchaseOrderListQuery extends PaginationQuery {
   status?: PurchaseOrderStatus
+  payment_status?: PurchaseOrderPaymentStatus
+  invoice_status?: PurchaseOrderInvoiceStatus
 }
 
 export interface ProcurementOptions {

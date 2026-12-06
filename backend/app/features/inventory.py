@@ -775,6 +775,9 @@ def create_inventory_router(
             )
             return response
 
+    from backend.app.features.inventory_usage import create_inventory_usage_router
+
+    router.include_router(create_inventory_usage_router(get_connection, get_settings))
     return router
 
 

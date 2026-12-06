@@ -16,6 +16,7 @@ import ProcurementImportPreview from './ProcurementImportPreview'
 import PurchaseOrderNumberField from './PurchaseOrderNumberField'
 import PurchaseOrderTaxFields from './PurchaseOrderTaxFields'
 import PurchaseOrderPriceFields from './PurchaseOrderPriceFields'
+import PurchaseOrderProgress, { invoiceStatusOptions, paymentStatusOptions } from './PurchaseOrderProgress'
 import { calculatePurchaseTax, purchaseUnitPrices, taxRateToBps, taxRateToInput } from './purchaseTax'
 import { registerAccountCleanup } from '../../api'
 import { useAccess } from '../access/useAccess'
@@ -52,6 +53,7 @@ export default function ProcurementWorkspace({ projectCode, readonly = false, re
   const [order, setOrder] = useState<PurchaseOrderRecordDto | null>(null)
   const requestedOrderId = useRef<number | null>(null)
   const [drawer, setDrawer] = useState(false)
+  const [recordTab, setRecordTab] = useState('receipts')
   const [detailLoading, setDetailLoading] = useState(false)
   const [detailError, setDetailError] = useState('')
   const [files, setFiles] = useState<File[]>([])
@@ -107,6 +109,7 @@ export default function ProcurementWorkspace({ projectCode, readonly = false, re
   useEffect(() => {
     if (!access.can(sectionPermissions[tab]!)) { const visible = sections.find(section => access.can(sectionPermissions[section]!)); if (visible) setTab(visible) }
     if (!access.can('procurement.orders.view')) { setOrder(null); setDrawer(false); setDetailError('') }
+    if (!access.can(`procurement.${recordTab}.view`)) setRecordTab(['receipts', 'payments', 'invoices'].find(key => access.can(`procurement.${key}.view`)) ?? '')
   }, [access.accessRevision, access.namespace])
 
   useEffect(() => {
@@ -135,7 +138,10 @@ export default function ProcurementWorkspace({ projectCode, readonly = false, re
     if (next.kind === 'quote') values = { ...values, list_id: next.list?.id, procurement_line_ids: availableLines.filter(item => item.list.id === next.list?.id).map(item => item.line.id), title: next.list ? `${next.list.name} 报价单` : '' }
     form.setFieldsValue(values); setDialog(next)
   }
-  async function openOrder(item: PurchaseOrderRecordDto) { setSelectedOrderValue(String(item.id)) }
+  async function openOrder(item: PurchaseOrderRecordDto, requestedTab = 'receipts') {
+    setRecordTab(access.can(`procurement.${requestedTab}.view`) ? requestedTab : ['receipts', 'payments', 'invoices'].find(key => access.can(`procurement.${key}.view`)) ?? '')
+    setSelectedOrderValue(String(item.id))
+  }
 
   async function confirmLine(list: ProcurementListDetailDto, line: ProcurementLineDto) {
     if (!canAct('procurement.lines.confirm') || locked || line.confirmation_status !== 'draft' || line.edit_block_reason) return
@@ -353,9 +359,18 @@ export default function ProcurementWorkspace({ projectCode, readonly = false, re
           <Pagination className={styles.pagination} current={data.listPage.page} pageSize={data.listPage.page_size} total={data.listPage.total} hideOnSinglePage showSizeChanger pageSizeOptions={[20, 50, 100]} showTotal={(total) => `共 ${total} 份清单`} onChange={(page, size) => void data.loadLists(size !== data.listPage.page_size ? 1 : page, size).catch(() => undefined)} />
         </> },
         { key: 'orders', label: `采购单 (${data.orders.total})`, children: <>
-          <div className={styles.toolbar}><Typography.Text type="secondary">点击采购单号查看明细、确认订单或登记到货与付款。</Typography.Text></div>
-          <Table<PurchaseOrderRecordDto> rowKey="id" size="small" dataSource={data.orders.items} loading={data.loading['采购单']} scroll={{ x: 850 }} locale={{ emptyText: <Empty description={readonly ? '此项目没有采购单' : orderLines.length ? '还没有采购单，选择供应商和清单物料开始下单' : '先确认需要采购的物料，再创建采购单'}>{!readonly && <Button onClick={() => orderLines.length ? open({ kind: 'order' }) : setTab('lists')} disabled={locked}>{orderLines.length ? '创建第一张采购单' : '前往采购清单'}</Button>}</Empty> }} pagination={{ current: data.orders.page, pageSize: data.orders.page_size, total: data.orders.total, showSizeChanger: true, onChange: (page, size) => void data.loadOrders(size !== data.orders.page_size ? 1 : page, size).catch(() => undefined) }} columns={[
-            { title: '采购单号', dataIndex: 'order_no', render: (value: string, item) => <Button type="link" onClick={() => void openOrder(item)}>{value}</Button> }, { title: '供应商', dataIndex: 'supplier_company_name' }, { title: '状态', dataIndex: 'status', render: statusTag }, { title: '下单日期', dataIndex: 'ordered_on' }, { title: '预计到货', dataIndex: 'expected_delivery_on', render: (value: string | null) => value || '—' }, { title: '采购总额', dataIndex: 'ordered_amount_cents', align: 'right', render: formatMoney },
+          <div className={styles.toolbar}>
+            <Space wrap>
+              {access.can('procurement.payments.view') && <Select aria-label="付款状态筛选" placeholder="全部付款状态" allowClear value={data.orderFilters.payment_status} options={paymentStatusOptions} style={{ minWidth: 150 }} onChange={value => void data.filterOrders({ ...data.orderFilters, payment_status: value }).catch(() => undefined)} />}
+              {access.can('procurement.invoices.view') && <Select aria-label="开票状态筛选" placeholder="全部开票状态" allowClear value={data.orderFilters.invoice_status} options={invoiceStatusOptions} style={{ minWidth: 150 }} onChange={value => void data.filterOrders({ ...data.orderFilters, invoice_status: value }).catch(() => undefined)} />}
+            </Space>
+            <Typography.Text type="secondary">点击付款或开票状态查看记录。草稿、取消单不计待付与待开。</Typography.Text>
+          </div>
+          <Table<PurchaseOrderRecordDto> rowKey="id" size="small" dataSource={data.orders.items} loading={data.loading['采购单']} scroll={{ x: 1160 }} locale={{ emptyText: <Empty description={data.orderFilters.payment_status || data.orderFilters.invoice_status ? '没有符合当前状态的采购单，请调整筛选' : readonly ? '此项目没有采购单' : orderLines.length ? '还没有采购单，选择供应商和清单物料开始下单' : '先确认需要采购的物料，再创建采购单'}>{!readonly && !data.orderFilters.payment_status && !data.orderFilters.invoice_status && <Button onClick={() => orderLines.length ? open({ kind: 'order' }) : setTab('lists')} disabled={locked}>{orderLines.length ? '创建第一张采购单' : '前往采购清单'}</Button>}</Empty> }} pagination={{ current: data.orders.page, pageSize: data.orders.page_size, total: data.orders.total, showSizeChanger: true, onChange: (page, size) => void data.loadOrders(size !== data.orders.page_size ? 1 : page, size).catch(() => undefined) }} columns={[
+            { title: '采购单号', dataIndex: 'order_no', width: 220, render: (value: string, item) => <Button type="link" onClick={() => void openOrder(item)}>{value}</Button> }, { title: '供应商', dataIndex: 'supplier_company_name', width: 160 },
+            ...(access.can('procurement.payments.view') ? [{ title: '付款', key: 'payment', width: 165, render: (_: unknown, item: PurchaseOrderRecordDto) => <PurchaseOrderProgress order={item} kind="payment" showAmounts={access.can('sensitive.procurement_prices')} onOpen={() => void openOrder(item, 'payments')} /> }] : []),
+            ...(access.can('procurement.invoices.view') ? [{ title: '进项开票', key: 'invoice', width: 165, render: (_: unknown, item: PurchaseOrderRecordDto) => <PurchaseOrderProgress order={item} kind="invoice" showAmounts={access.can('sensitive.procurement_prices')} onOpen={() => void openOrder(item, 'invoices')} /> }] : []),
+            { title: '订单状态', dataIndex: 'status', render: statusTag }, { title: '采购总额', dataIndex: 'ordered_amount_cents', align: 'right', render: formatMoney }, { title: '下单日期', dataIndex: 'ordered_on' }, { title: '预计到货', dataIndex: 'expected_delivery_on', render: (value: string | null) => value || '—' },
           ]} />
         </> },
         { key: 'import', label: 'Excel 导入', children: <Space orientation="vertical" style={{ width: '100%' }}>
@@ -389,14 +404,14 @@ export default function ProcurementWorkspace({ projectCode, readonly = false, re
       {detailError && <Alert type="error" showIcon title={detailError} action={<Button onClick={() => requestedOrderId.current !== null && void loadOrder(requestedOrderId.current).catch(() => undefined)}>重试</Button>} />}
       {order && <Space orientation="vertical" style={{ width: '100%' }}>
         <Space wrap><ActivitySummary summary={order.activity_summary} /><OperationHistory resourceType="purchase_order" resourceId={order.id} title="采购单操作记录" /></Space>
-        <Descriptions bordered size="small" column={2} items={[{ key: 'supplier', label: '供应商', children: order.supplier_company_name }, { key: 'status', label: '状态', children: statusTag(order.status) }, { key: 'date', label: '下单 / 预计到货', children: `${order.ordered_on} / ${order.expected_delivery_on || '未填写'}` }, { key: 'amount', label: order.tax_rate_bps == null ? '采购总额' : '含税总额', children: formatMoney(order.ordered_amount_cents) }, { key: 'tax-rate', label: '采购税率', children: order.tax_rate_bps == null ? '未设置' : `${taxRateToInput(order.tax_rate_bps)}%` }, { key: 'net', label: order.tax_rate_bps == null ? '原采购金额' : '未税合计', children: formatMoney(order.net_amount_cents ?? order.ordered_amount_cents) }, { key: 'tax', label: '税额', children: order.tax_rate_bps == null ? '未设置' : formatMoney(order.tax_amount_cents ?? null) }, { key: 'paid', label: '已付款', children: formatMoney(order.paid_amount_cents ?? 0) }, { key: 'invoiced', label: '已开票', children: formatMoney(order.invoiced_amount_cents ?? 0) }, { key: 'unpaid', label: '未付款', children: formatMoney(Math.max(0, order.ordered_amount_cents - (order.paid_amount_cents ?? 0))) }, { key: 'files', label: '合同与附件', span: 2, children: <AttachmentLinks projectCode={projectCode} ids={order.document_version_ids} options={data.documents} /> }, { key: 'notes', label: '备注', span: 2, children: order.cancel_reason || order.notes || '—' }].filter(item => !['paid','unpaid'].includes(item.key) || access.can('procurement.payments.view')).filter(item => item.key !== 'invoiced' || access.can('procurement.invoices.view'))} />
+        <Descriptions bordered size="small" column={2} items={[{ key: 'supplier', label: '供应商', children: order.supplier_company_name }, { key: 'status', label: '状态', children: statusTag(order.status) }, { key: 'date', label: '下单 / 预计到货', children: `${order.ordered_on} / ${order.expected_delivery_on || '未填写'}` }, { key: 'amount', label: order.tax_rate_bps == null ? '采购总额' : '含税总额', children: formatMoney(order.ordered_amount_cents) }, { key: 'tax-rate', label: '采购税率', children: order.tax_rate_bps == null ? '未设置' : `${taxRateToInput(order.tax_rate_bps)}%` }, { key: 'net', label: order.tax_rate_bps == null ? '原采购金额' : '未税合计', children: formatMoney(order.net_amount_cents ?? order.ordered_amount_cents) }, { key: 'tax', label: '税额', children: order.tax_rate_bps == null ? '未设置' : formatMoney(order.tax_amount_cents ?? null) }, { key: 'paid', label: '已付款', children: formatMoney(order.paid_amount_cents ?? null) }, { key: 'invoiced', label: '已开票', children: formatMoney(order.invoiced_amount_cents ?? null) }, { key: 'unpaid', label: '未付款', children: formatMoney(order.unpaid_amount_cents ?? null) }, { key: 'files', label: '合同与附件', span: 2, children: <AttachmentLinks projectCode={projectCode} ids={order.document_version_ids} options={data.documents} /> }, { key: 'notes', label: '备注', span: 2, children: order.cancel_reason || order.notes || '—' }].filter(item => !['paid','unpaid'].includes(item.key) || access.can('procurement.payments.view')).filter(item => item.key !== 'invoiced' || access.can('procurement.invoices.view'))} />
         {!readonly && <Space wrap>{order.status === 'draft' && <><Button disabled={locked || (!access.can('procurement.orders.edit') || !access.can('sensitive.procurement_prices'))} onClick={() => open({ kind: 'edit-order', order })}>编辑采购单</Button><Button type="primary" disabled={locked || !access.can('procurement.orders.confirm')} onClick={() => void confirmOrder()}>确认采购单</Button></>}
           {['confirmed', 'partially_received'].includes(order.status) && <Button type="primary" disabled={locked || !access.can('procurement.receipts.register')} onClick={() => open({ kind: 'receipt', order })}>登记到货</Button>}
           {['confirmed', 'partially_received', 'received'].includes(order.status) && <><Button disabled={locked || (!access.can('procurement.payments.register') || !access.can('sensitive.procurement_prices'))} onClick={() => open({ kind: 'payment', order })}>登记付款</Button><Button disabled={locked || (!access.can('procurement.invoices.register') || !access.can('sensitive.procurement_prices'))} onClick={() => open({ kind: 'invoice', order })}>登记进项发票</Button></>}
           {['draft', 'confirmed'].includes(order.status) && <Button danger disabled={locked || !access.can('procurement.orders.cancel')} onClick={() => open({ kind: 'cancel-order', order })}>取消采购单</Button>}
         </Space>}
         <Table size="small" rowKey="id" dataSource={order.lines} pagination={false} scroll={{ x: 960 }} columns={[{ title: '物料', dataIndex: 'procurement_line_id', render: lineLabel }, { title: '采购数量', dataIndex: 'quantity' }, { title: '到货数量', dataIndex: 'received_quantity' }, { title: order.tax_rate_bps == null ? '成本单价' : '未税成本单价', dataIndex: 'unit_cost_cents', render: formatMoney }, { title: '含税成本单价', key: 'gross_unit_cost', render: (_, line) => formatMoney(line.gross_unit_cost_cents ?? purchaseUnitPrices({ cost: centsToYuan(line.unit_cost_cents) }, order.tax_rate_bps ?? null).gross) }, { title: '税额', dataIndex: 'tax_amount_cents', render: (value: number | undefined) => order.tax_rate_bps == null ? '未设置' : formatMoney(value ?? null) }, { title: order.tax_rate_bps == null ? '金额' : '含税金额', dataIndex: 'line_amount_cents', render: formatMoney }, { title: '超采原因', dataIndex: 'overage_reason', render: (value: string | null) => value || '—' }]} />
-        <Tabs items={[
+        <Tabs activeKey={recordTab} onChange={setRecordTab} items={[
           { key: 'receipts', label: '到货历史', children: <Space orientation="vertical" style={{ width: '100%' }}>{!(order.goods_receipts?.length) && <Empty description="暂无到货记录" />}{order.goods_receipts?.map((receipt) => <Card key={receipt.id} size="small" title={`${receipt.received_on} · ${receipt.warehouse_name} · #${receipt.id}`} extra={<Space><Tag>{receipt.status === 'active' ? '有效' : '已冲销'}</Tag>{!readonly && receipt.status === 'active' && <Button size="small" danger disabled={locked || !access.can('procurement.receipts.reverse')} onClick={() => open({ kind: 'reverse-receipt', order, record: receipt })}>冲销</Button>}</Space>}>
             <Space wrap><ActivitySummary summary={receipt.activity_summary} /><OperationHistory resourceType="goods_receipt" resourceId={receipt.id} title="到货操作记录" /></Space>
             {receipt.reversal_reason && <Alert type="warning" title={`冲销原因：${receipt.reversal_reason}`} />}

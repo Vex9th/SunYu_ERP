@@ -272,6 +272,7 @@ for resource, prefix, actions in (
         _routes(prefix + "." + action, resource, names)
 _routes("procurement.lines.view", None, "get_procurement_options")
 _routes("procurement.lines.export", "procurement_list", "export_procurement_lists")
+_routes("inventory.view", None, "list_project_inventory_usage export_project_inventory_usage")
 _routes("payroll.view", None, "list_payroll_workers get_payroll_worker list_payroll_entries list_payroll_payments")
 _routes("payroll.pay", "payroll_payment", "preview_payroll_payment create_payroll_payment")
 _routes("payroll.initialize", "payroll_payment", "create_payroll_opening")

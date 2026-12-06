@@ -15,6 +15,7 @@ from fastapi.responses import StreamingResponse
 from openpyxl import Workbook
 from openpyxl.styles import Alignment, Font, PatternFill
 
+from backend.app.core.access import require_permission
 from backend.app.core.config import Settings
 from backend.app.core.database import transaction, transaction_immediate
 from backend.app.core.entity_ids import next_entity_id
@@ -824,42 +825,66 @@ def create_procurement_router(
         _: None = authentication_dependency,
         connection: sqlite3.Connection = connection_dependency,
     ) -> dict[str, object]:
-        project = _project(connection, _normalize_project_path(project_code))
-        page, page_size = _read_pagination(request)
-        selected_status = _single_query(request, "status")
-        if selected_status is not None and selected_status not in {
-            "draft",
-            "confirmed",
-            "partially_received",
-            "received",
-            "cancelled",
-        }:
-            raise _invalid_payload("Invalid purchase order status")
-        where = "project_id = ?"
-        parameters: list[object] = [project["id"]]
-        if selected_status is not None:
-            where += " AND status = ?"
-            parameters.append(selected_status)
-        total = connection.execute(
-            f"SELECT COUNT(*) FROM purchase_orders WHERE {where}",
-            parameters,
-        ).fetchone()[0]
-        rows = connection.execute(
-            f"""
-            SELECT * FROM purchase_orders WHERE {where}
-            ORDER BY ordered_on DESC, id DESC LIMIT ? OFFSET ?
-            """,
-            (*parameters, page_size, (page - 1) * page_size),
-        ).fetchall()
-        return {
-            "items": [
-                _order_response(connection, row, str(project["project_code"]))
-                for row in rows
-            ],
-            "total": total,
-            "page": page,
-            "page_size": page_size,
-        }
+        with transaction(connection):
+            project = _project(connection, _normalize_project_path(project_code))
+            page, page_size = _read_pagination(request)
+            selected_status = _single_query(request, "status")
+            if selected_status is not None and selected_status not in {
+                "draft",
+                "confirmed",
+                "partially_received",
+                "received",
+                "cancelled",
+            }:
+                raise _invalid_payload("Invalid purchase order status")
+            progress_filters = {}
+            for field, permission, statuses in (
+                ("payment_status", "procurement.payments.view", {"unpaid", "partial", "paid"}),
+                ("invoice_status", "procurement.invoices.view", {"not_invoiced", "partial", "invoiced"}),
+            ):
+                selected = _single_query(request, field)
+                if selected is not None:
+                    require_permission(request.state.principal, permission, project_id=int(project["id"]))
+                    if selected not in statuses | {"draft", "cancelled", "not_required"}:
+                        raise _invalid_payload(f"Invalid purchase order {field}")
+                    progress_filters[field] = selected
+            where = "project_id = ?"
+            parameters: list[object] = [project["id"]]
+            if selected_status is not None:
+                where += " AND status = ?"
+                parameters.append(selected_status)
+            if progress_filters:
+                progress = _project_order_progress(connection, int(project["id"]))
+                matching_rows = [
+                    row for row in connection.execute(
+                        f"SELECT * FROM purchase_orders WHERE {where} ORDER BY ordered_on DESC, id DESC",
+                        parameters,
+                    )
+                    if all(progress[int(row["id"])][field] == value for field, value in progress_filters.items())
+                ]
+                total = len(matching_rows)
+                rows = matching_rows[(page - 1) * page_size:page * page_size]
+            else:
+                total = connection.execute(
+                    f"SELECT COUNT(*) FROM purchase_orders WHERE {where}",
+                    parameters,
+                ).fetchone()[0]
+                rows = connection.execute(
+                    f"""
+                    SELECT * FROM purchase_orders WHERE {where}
+                    ORDER BY ordered_on DESC, id DESC LIMIT ? OFFSET ?
+                    """,
+                    (*parameters, page_size, (page - 1) * page_size),
+                ).fetchall()
+            return {
+                "items": [
+                    _order_response(connection, row, str(project["project_code"]))
+                    for row in rows
+                ],
+                "total": total,
+                "page": page,
+                "page_size": page_size,
+            }
 
     @router.post(
         "/api/projects/{project_code}/purchase-orders",
@@ -1870,6 +1895,53 @@ def _line_facts(connection: sqlite3.Connection, line_id: int) -> dict[str, int]:
     }
 
 
+def _order_progress(status: str, ordered: int, paid: int, invoiced: int) -> dict[str, object]:
+    inactive_status = None
+    if status in {"draft", "cancelled"}:
+        inactive_status = status
+    elif ordered == 0:
+        inactive_status = "not_required"
+    return {
+        "payment_status": inactive_status or _amount_status(paid, ordered, zero="unpaid", complete="paid"),
+        "invoice_status": inactive_status or _amount_status(invoiced, ordered, zero="not_invoiced", complete="invoiced"),
+        "unpaid_amount_cents": 0 if inactive_status else max(0, ordered - paid),
+        "uninvoiced_amount_cents": 0 if inactive_status else max(0, ordered - invoiced),
+    }
+
+
+def _project_order_progress(connection: sqlite3.Connection, project_id: int) -> dict[int, dict[str, object]]:
+    # 批量汇总整个项目后筛选，再分页；复用金额算法以保留含税报价和逐行舍入精度。
+    amounts: Counter[int] = Counter()
+    for line in connection.execute(
+        """SELECT lines.* FROM purchase_order_lines AS lines
+        JOIN purchase_orders AS orders ON orders.id = lines.purchase_order_id
+        WHERE orders.project_id = ?""", (project_id,),
+    ):
+        amounts[int(line["purchase_order_id"])] += gross_line_value(
+            int(line["unit_cost_cents"]), int(line["quantity_milli"]),
+            int(line["tax_amount_cents"]), line["gross_unit_cost_cents"],
+        )
+    totals = {}
+    for table in ("supplier_payments", "supplier_invoices"):
+        totals[table] = {
+            int(row["purchase_order_id"]): int(row["amount_cents"])
+            for row in connection.execute(
+                f"""SELECT records.purchase_order_id, SUM(records.amount_cents) AS amount_cents
+                FROM {table} AS records JOIN purchase_orders AS orders ON orders.id = records.purchase_order_id
+                WHERE orders.project_id = ? AND records.status = 'active'
+                GROUP BY records.purchase_order_id""", (project_id,),
+            )
+        }
+    return {
+        int(row["id"]): _order_progress(
+            str(row["status"]), amounts[int(row["id"])],
+            totals["supplier_payments"].get(int(row["id"]), 0),
+            totals["supplier_invoices"].get(int(row["id"]), 0),
+        )
+        for row in connection.execute("SELECT id, status FROM purchase_orders WHERE project_id = ?", (project_id,))
+    }
+
+
 def _order_response(
     connection: sqlite3.Connection,
     row: sqlite3.Row,
@@ -1925,6 +1997,8 @@ def _order_response(
             (row["id"],),
         ).fetchall()
     ]
+    paid_amount = sum(int(payment["amount_cents"]) for payment in payments if payment["status"] == "active")
+    invoiced_amount = sum(int(invoice["amount_cents"]) for invoice in invoices if invoice["status"] == "active")
     return {
         "id": row["id"],
         "project_code": project_code,
@@ -1941,16 +2015,9 @@ def _order_response(
         "net_amount_cents": net_amount,
         "tax_amount_cents": tax_amount,
         "ordered_amount_cents": net_amount + tax_amount,
-        "paid_amount_cents": sum(
-            int(payment["amount_cents"])
-            for payment in payments
-            if payment["status"] == "active"
-        ),
-        "invoiced_amount_cents": sum(
-            int(invoice["amount_cents"])
-            for invoice in invoices
-            if invoice["status"] == "active"
-        ),
+        "paid_amount_cents": paid_amount,
+        "invoiced_amount_cents": invoiced_amount,
+        **_order_progress(str(row["status"]), net_amount + tax_amount, paid_amount, invoiced_amount),
         "received_amount_cents": sum(
             int(line["value_cents"])
             for receipt in receipts

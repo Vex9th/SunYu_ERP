@@ -55,6 +55,17 @@ function mount(session: SessionState = ownerSession) {
   )
 }
 describe('React 项目关闭与恢复', () => {
+  it('项目库存授权控制领用统计入口，归档项目仍可查看', async () => {
+    repository.getProjectDashboard.mockResolvedValue({ ...dashboard, project: { ...dashboard.project, status: 'archived' } })
+    const member = { ...ownerSession, user: { ...ownerSession.user!, id: 2, is_owner: false, group_id: 1 }, permissions: ['projects.view', 'inventory.view'], project_ids: [dashboard.project.id] }
+    const view = mount(member)
+    expect(await screen.findByRole('tab', { name: '领用统计' })).toBeTruthy()
+    view.unmount()
+    mount({ ...member, permissions: ['projects.view'] })
+    await screen.findByRole('heading', { name: dashboard.project.name })
+    expect(screen.queryByRole('tab', { name: '领用统计' })).toBeNull()
+  })
+
   it('没有公司查看权时仍能查看项目，不读取被隐藏的公司信息', async () => {
     repository.getProjectDashboard.mockResolvedValue({ ...dashboard, company: null, contacts: [], stages: [] })
     mount({ ...ownerSession, user: { ...ownerSession.user!, id: 2, is_owner: false, group_id: 1 }, permissions: ['projects.view', 'procurement.lines.view'], project_ids: [dashboard.project.id] })

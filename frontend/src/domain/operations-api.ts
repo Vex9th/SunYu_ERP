@@ -141,7 +141,14 @@ export interface PurchaseOrderLineDto extends PurchaseOrderLineInput {
   line_amount_cents: MoneyCents
 }
 
+export type PurchaseOrderPaymentStatus = 'unpaid' | 'partial' | 'paid' | 'draft' | 'cancelled' | 'not_required'
+export type PurchaseOrderInvoiceStatus = 'not_invoiced' | 'partial' | 'invoiced' | 'draft' | 'cancelled' | 'not_required'
+
 export interface PurchaseOrderDto extends Omit<PurchaseOrderInput, 'lines'>, ActivityTracked {
+  payment_status?: PurchaseOrderPaymentStatus | null
+  invoice_status?: PurchaseOrderInvoiceStatus | null
+  unpaid_amount_cents?: MoneyCents | null
+  uninvoiced_amount_cents?: MoneyCents | null
   net_amount_cents?: MoneyCents
   tax_amount_cents?: MoneyCents
   id: number

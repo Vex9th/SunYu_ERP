@@ -57,6 +57,7 @@ const ProjectCommercial = lazy(() => import('./project/ProjectCommercial'))
 const ProcurementWorkspace = lazy(
   () => import('./procurement/ProcurementWorkspace'),
 )
+const InventoryUsageWorkspace = lazy(() => import('./inventory/InventoryUsageWorkspace'))
 const WorkforceWorkspace = lazy(() => import('./workforce/WorkforceWorkspace'))
 const DeliveryWorkspace = lazy(() => import('./delivery/DeliveryWorkspace'))
 const repository = createHttpProjectOperatingRepository()
@@ -66,6 +67,7 @@ const tabs = [
   { key: 'documents', label: '资料文件' },
   { key: 'commercial', label: '报价与收款' },
   { key: 'procurement', label: '采购管理' },
+  { key: 'inventory-usage', label: '领用统计' },
   { key: 'workforce', label: '人员与施工' },
   { key: 'delivery', label: '交付与售后' },
 ]
@@ -105,7 +107,7 @@ function ProjectWorkspace({ projectCode }: { projectCode: string }) {
   const data = dashboard.data
   const readonly = data?.project.status === 'archived'
   const base = `/projects/${encodeURIComponent(projectCode)}`
-  const tabPermissions: Record<string, string[]> = { '': ['projects.view'], stages: ['project_stages.view'], documents: ['documents.view'], commercial: ['quotes.view', 'contracts.view', 'customer_receipts.view'], procurement: ['procurement.lines.view', 'procurement.orders.view'], workforce: ['workforce.view', 'dispatches.view', 'site_reports.view', 'material_advances.view'], delivery: ['documents.view', 'engineering_changes.view', 'acceptance.view', 'warranty.view', 'after_sales.view', 'customer_invoices.view'] }
+  const tabPermissions: Record<string, string[]> = { '': ['projects.view'], stages: ['project_stages.view'], documents: ['documents.view'], commercial: ['quotes.view', 'contracts.view', 'customer_receipts.view'], procurement: ['procurement.lines.view', 'procurement.orders.view'], 'inventory-usage': ['inventory.view'], workforce: ['workforce.view', 'dispatches.view', 'site_reports.view', 'material_advances.view'], delivery: ['documents.view', 'engineering_changes.view', 'acceptance.view', 'warranty.view', 'after_sales.view', 'customer_invoices.view'] }
   const allowedTab = (key: string) => tabPermissions[key]?.some(permission => can(permission, data?.project.id)) ?? false
   return (
     <div className={styles.stack}>
@@ -211,6 +213,9 @@ function ProjectWorkspace({ projectCode }: { projectCode: string }) {
                 projectCode={projectCode}
                 readonly={readonly}
               />
+            )}
+            {activeTab === 'inventory-usage' && allowedTab('inventory-usage') && (
+              <InventoryUsageWorkspace projectCode={projectCode} />
             )}
             {activeTab === 'workforce' && allowedTab('workforce') && (
               <WorkforceWorkspace

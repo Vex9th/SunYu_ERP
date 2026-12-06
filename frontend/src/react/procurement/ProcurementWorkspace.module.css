@@ -8,6 +8,11 @@
 .toolbar { margin-bottom: 16px; }
 .secondary { font-size: 13px; color: #596579; margin-top: 3px; line-height: 1.6; overflow-wrap: anywhere; }
 .pagination { display: flex; justify-content: flex-end; margin-top: 16px; }
+.orderProgress { display: flex; flex-direction: column; gap: 4px; align-items: flex-start; }
+.progressButton { padding: 0 !important; height: auto !important; }
+.progressButton :global(.ant-tag) { margin-inline-end: 0; }
+.progressAmounts { display: flex; flex-direction: column; gap: 2px; color: #596579; font-size: 12px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.progressHint { font-size: 12px; }
 .formGrid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 16px; }
 .orderHeader { display: grid; grid-template-columns: minmax(0, 1.4fr) repeat(2, minmax(0, 1fr)); gap: 0 16px; }
 .numberingGrid { display: grid; grid-template-columns: 210px minmax(0, 1fr); gap: 0 16px; }

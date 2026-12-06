@@ -328,6 +328,7 @@ function Shell({
                     '/projects/:projectCode/documents/:documentId',
                     '/projects/:projectCode/commercial',
                     '/projects/:projectCode/procurement',
+                    '/projects/:projectCode/inventory-usage',
                     '/projects/:projectCode/workforce',
                     '/projects/:projectCode/delivery',
                   ].map((path) => (

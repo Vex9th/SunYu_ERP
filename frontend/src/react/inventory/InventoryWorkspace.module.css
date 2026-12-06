@@ -28,6 +28,8 @@
 .detailActions { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 12px; margin: 12px 0; }
 .sectionHeading { border-top: 1px solid #e1e6ee; padding-top: 18px; margin-top: 10px; }
 .sectionHeading h5 { margin: 0 0 6px !important; }
+.usageTotals { display: flex; gap: 12px 24px; flex-wrap: wrap; margin-top: 20px; padding: 14px 0; border-top: 1px solid #e1e6ee; border-bottom: 1px solid #e1e6ee; color: #596579; }
+.usageTotals strong { color: #1d2b43; font-variant-numeric: tabular-nums; }
 @media (max-width: 1050px) { .toolbar { align-items: flex-start; flex-direction: column; } }
 @media (max-width: 760px) {
   .header { align-items: flex-start; flex-direction: column; }
