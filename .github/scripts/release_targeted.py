@@ -18,8 +18,8 @@ from publish_lanzou import prepare as verify_package
 from release_cleanup import MARKER, checked_batch, register_batch
 
 PROJECT = Path(__file__).resolve().parents[2]
-BASELINE_TAG = 'v1.2.16'
-BASELINE_SHA256 = '0a6c7a41cbea88b0cd30962a48bdbfe8452005989ff0155675983d5366f80c59'
+BASELINE_TAG = 'v1.2.17'
+BASELINE_SHA256 = 'c1cdd2a881048c28d575c11399a0cd2986fcfd81c96bafcb9302dd12f0e85c84'
 TAG = re.compile(r'v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)')
 
 

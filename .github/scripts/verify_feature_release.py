@@ -1,4 +1,4 @@
-"""v1.2.17：隔离 Windows 成品升级、既有采购工资数据保留及真实分发验证。"""
+"""v1.2.18：隔离 Windows 升级、采购状态/领用统计/批量领用及真实分发验证。"""
 from __future__ import annotations
 
 import argparse
@@ -18,9 +18,9 @@ from pathlib import Path
 import httpx
 from openpyxl import load_workbook
 
-VERSION = "1.2.17"
-BASELINE = "1.2.16"
-BASELINE_SHA = "0a6c7a41cbea88b0cd30962a48bdbfe8452005989ff0155675983d5366f80c59"
+VERSION = "1.2.18"
+BASELINE = "1.2.17"
+BASELINE_SHA = "c1cdd2a881048c28d575c11399a0cd2986fcfd81c96bafcb9302dd12f0e85c84"
 MIGRATIONS = set()
 NEW_TABLES = set()
 NEW_COLUMNS = {}
@@ -330,6 +330,151 @@ def new_features(h):
     return {path: get(owner, path) for path in paths}
 
 
+def procurement_inventory_features(h):
+    """仅在升级后验证新接口，普通工作组通过真实成品 HTTP 路由操作。"""
+    owner = h.client
+    projects = [write(owner, "POST", "/api/projects", {
+        "project_code": code, "company_id": h.workflow_company["id"], "name": code,
+        "description": "本批次隔离采购状态与领用验证"}, 201)
+        for code in ("RELEASE-MATERIAL-A", "RELEASE-MATERIAL-B")]
+    base = "/api/projects/RELEASE-MATERIAL-A"
+    other = "/api/projects/RELEASE-MATERIAL-B"
+    permission_keys = {"projects.view", "inventory.manage", "inventory.shared.view",
+                       "procurement.orders.view", "procurement.payments.register",
+                       "procurement.invoices.register", "sensitive.procurement_prices"}
+    member, group = member_client(owner, "成品合成仓管", [projects[0]["id"]], permission_keys)
+    assert "dispatches.view" not in group["permission_keys"]
+    paths = [base + "/purchase-orders", base + "/inventory-usage",
+             base + "/inventory-usage?view=details"]
+    with closing(member):
+        listing = write(owner, "POST", base + "/procurement-lists", {"name": "成品状态清单", "notes": None}, 201)
+        expected = {}
+        for number, (name, paid, invoiced) in enumerate([
+            ("UNPAID", 0, 0), ("PARTIAL", 3000, 4000), ("FULL", 10000, 10000), ("CANCELLED", 0, 0),
+        ], 1):
+            line = write(owner, "POST", f"{base}/procurement-lists/{listing['id']}/lines", {
+                "sequence_no": number, "category": "验证", "name": name, "specification": None,
+                "brand": None, "model": None, "quantity": "10.000", "unit": "PCS",
+                "unit_cost_cents": 1000, "quoted_unit_price_cents": 1500}, 201)
+            write(owner, "POST", f"{base}/procurement-lists/{listing['id']}/lines/{line['id']}/confirm",
+                  {"expected_revision": line["revision"]})
+            order = write(owner, "POST", base + "/purchase-orders", {
+                "order_no": "RELEASE_" + name, "supplier_company_id": h.workflow_company["id"],
+                "ordered_on": "2026-12-06", "expected_delivery_on": None, "notes": None,
+                "document_version_ids": [], "lines": [{"procurement_line_id": line["id"],
+                    "quantity": "10.000", "unit_cost_cents": 1000, "overage_reason": None}]}, 201)
+            path = f"{base}/purchase-orders/{order['id']}"
+            order = write(owner, "POST", path + ("/cancel" if name == "CANCELLED" else "/confirm"),
+                          {"expected_revision": order["revision"], **({"reason": "合成取消"} if name == "CANCELLED" else {})})
+            if paid:
+                write(member, "POST", path + "/supplier-payments", {
+                    "paid_on": "2026-12-06", "amount_cents": paid, "payment_method": "转账",
+                    "reference_no": None, "notes": None,
+                    "allocations": [{"purchase_order_line_id": order["lines"][0]["id"], "amount_cents": paid}]}, 201)
+            if invoiced:
+                write(member, "POST", path + "/supplier-invoices", {
+                    "invoice_no": "RELEASE_INV_" + name, "invoiced_on": "2026-12-06",
+                    "amount_cents": invoiced, "document_version_ids": [],
+                    "allocations": [{"purchase_order_line_id": order["lines"][0]["id"], "amount_cents": invoiced}]}, 201)
+            expected[order["id"]] = (name, paid, invoiced)
+        states = {"UNPAID": ("unpaid", "not_invoiced"), "PARTIAL": ("partial", "partial"),
+                  "FULL": ("paid", "invoiced"), "CANCELLED": ("cancelled", "cancelled")}
+        for row in get(member, base + "/purchase-orders")["items"]:
+            name, paid, invoiced = expected[row["id"]]
+            assert (row["payment_status"], row["invoice_status"]) == states[name]
+            assert (row["paid_amount_cents"], row["invoiced_amount_cents"]) == (paid, invoiced)
+            assert row["unpaid_amount_cents"] == (0 if name == "CANCELLED" else 10000 - paid)
+            assert row["uninvoiced_amount_cents"] == (0 if name == "CANCELLED" else 10000 - invoiced)
+        for filter_key, value, name in (("payment_status", "partial", "PARTIAL"),
+                                        ("invoice_status", "invoiced", "FULL")):
+            filtered = get(member, f"{base}/purchase-orders?{filter_key}={value}&page_size=1")
+            assert filtered["total"] == 1 and filtered["items"][0]["order_no"] == "RELEASE_" + name
+        materials = [write(owner, "POST", "/api/inventory/items", {
+            "name": name, "brand": "合成", "model": "TEST", "specification": None,
+            "unit": "PCS", "notes": None, "opening_quantity": "10.000",
+            "opening_unit_cost_cents": price}, 201) for name, price in (("=1+2", 100), ("成品电缆", 200))]
+        item_paths = [f"/api/inventory/items/{item['id']}" for item in materials]
+        initial = [get(owner, path) for path in item_paths]
+        body = {"issued_on": "2026-12-06", "worker_id": None, "notes": "=成品批量领用",
+                "lines": [{"inventory_item_id": item["id"], "procurement_line_id": None,
+                           "quantity": quantity} for item, quantity in zip(materials, ("2.000", "999.000"))]}
+        failed = member.post(base + "/inventory-issues", json=body, headers={"Idempotency-Key": str(uuid.uuid4())})
+        assert failed.status_code == 409, failed.text
+        assert [get(owner, path) for path in item_paths] == initial
+        assert get(member, base + "/inventory-usage")["totals"]["line_count"] == 0
+        body["lines"][1]["quantity"] = "3.000"
+        key = {"Idempotency-Key": str(uuid.uuid4())}
+        created = member.post(base + "/inventory-issues", json=body, headers=key)
+        assert created.status_code == 201, created.text
+        issued = created.json()
+        repeated = member.post(base + "/inventory-issues", json=body, headers=key)
+        assert repeated.status_code == 201 and canonical_response(repeated.json()) == canonical_response(issued)
+        assert [get(owner, path)["quantity"] for path in item_paths] == ["8.000", "7.000"]
+        assert issued["total_cost_cents"] == 800 and len(issued["lines"]) == 2
+        write(owner, "POST", "/api/inventory/adjustments", {
+            "item_id": materials[0]["id"], "quantity_delta": "2.000", "unit_cost_cents": 1000,
+            "reason": "合成后续高价入库", "occurred_on": "2026-12-06"}, 201)
+        assert get(owner, item_paths[0])["average_unit_cost_cents"] == 280
+        snapshot_after_adjustment = [get(owner, path) for path in item_paths]
+        second = write(member, "POST", base + "/inventory-issues", {
+            **body, "lines": [{**line, "quantity": "1.000"} for line in body["lines"]]}, 201)
+        preview = get(member, f"{base}/inventory-usage?view=details&issue_id={second['id']}")
+        assert preview["total"] == 2 and {r["inventory_item_id"] for r in preview["items"]} == {i["id"] for i in materials}
+        assert second["total_cost_cents"] == 480
+        write(member, "POST", f"{base}/inventory-issues/{second['id']}/reverse",
+              {"expected_revision": second["revision"], "reason": "成品整单冲销验证"})
+        restored = [get(owner, path) for path in item_paths]
+        for old, current in zip(snapshot_after_adjustment, restored):
+            assert (current["quantity"], current["inventory_value_cents"]) == (old["quantity"], old["inventory_value_cents"])
+        summary = get(member, base + "/inventory-usage")
+        assert summary["totals"] == {"material_count": 2, "issue_count": 2, "line_count": 4,
+                                     "gross_value_cents": 1280, "reversed_value_cents": 480, "net_value_cents": 800}
+        rows = get(member, f"{base}/inventory-usage?view=details&issue_id={issued['id']}")["items"]
+        assert len(rows) == 2 and all(r["actor_name"] == "成品合成仓管" for r in rows)
+        assert all(r["procurement_line_id"] is None and r["worker_id"] is None for r in rows)
+        assert next(r for r in rows if r["inventory_item_id"] == materials[0]["id"])["unit_cost_cents"] == "100.00"
+        assert get(member, base + "/inventory-usage?view=details&status=reversed")["total"] == 2
+        excel = member.get(base + "/inventory-usage/export.xlsx?page_size=1")
+        assert excel.status_code == 200, excel.text
+        book = load_workbook(BytesIO(excel.content))
+        assert book.sheetnames == ["物料汇总", "领用明细"]
+        assert book.worksheets[0].max_row == 3 and book.worksheets[1].max_row == 5
+        assert sum(book.worksheets[0].cell(r, 15).value for r in (2, 3)) == 8
+        assert book.worksheets[0]["D2"].data_type == "s"
+        assert all(book.worksheets[1].cell(r, 18).value == "成品合成仓管" for r in range(2, 6))
+        book.close()
+        (h.output / "inventory-usage.xlsx").write_bytes(excel.content)
+        assert member.get(other + "/inventory-usage").status_code == 403
+        assert member.get(other + "/inventory-usage/export.xlsx").status_code == 403
+        assert member.post(other + "/inventory-issues", json=body,
+                           headers={"Idempotency-Key": str(uuid.uuid4())}).status_code == 403
+        no_prices, _ = member_client(owner, "成品无成本仓管", [projects[0]["id"]],
+            {"projects.view", "inventory.view", "inventory.shared.view", "procurement.orders.view",
+             "procurement.payments.view", "procurement.invoices.view"}, workflow=False)
+        with closing(no_prices):
+            hidden = get(no_prices, base + "/inventory-usage")
+            assert hidden["totals"]["net_value_cents"] is None
+            assert all(row["net_value_cents"] is None for row in hidden["items"])
+            hidden_excel = no_prices.get(base + "/inventory-usage/export.xlsx")
+            assert hidden_excel.status_code == 200
+            hidden_book = load_workbook(BytesIO(hidden_excel.content))
+            assert all(hidden_book.worksheets[0].cell(row, column).value is None
+                       for row in (2, 3) for column in (13, 14, 15))
+            hidden_book.close()
+            hidden_orders = get(no_prices, base + "/purchase-orders")["items"]
+            assert all(row["paid_amount_cents"] is None and row["unpaid_amount_cents"] is None for row in hidden_orders)
+            assert any(row["payment_status"] == "partial" for row in hidden_orders)
+    h.report["procurement_inventory"] = {
+        "ordinary_group_operations": True, "no_dispatch_permission_needed": True,
+        "order_payment_and_invoice_states": True, "state_filters": True,
+        "failed_batch_atomic": True, "batch_idempotency": True, "whole_issue_reversal": True,
+        "frozen_historical_cost": True, "scoped_access_and_price_redaction": True,
+        "excel_all_rows": True, "net_value_cents": 800, "issue_ids": [issued["id"], second["id"]],
+    }
+    h.checked("packaged procurement states/filters, ordinary-group batch issue atomicity/idempotency, frozen-cost usage/export, whole reversal and permissions pass")
+    return {path: get(owner, path) for path in paths + item_paths}
+
+
 ACTIONS = {"procurement.orders.create", "procurement.orders.edit", "procurement.orders.confirm",
            "procurement.receipts.register", "procurement.payments.register", "procurement.invoices.register"}
 OLD_KEYS = ACTIONS | {"procurement.orders.view", "procurement.receipts.view", "procurement.payments.view",
@@ -448,6 +593,7 @@ def main():
         h.report["feature_api_before_sha256"] = hashlib.sha256(
             json.dumps(feature_snapshot, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
         h.checked("existing payroll, opening/payment allocations, imported draft lists and audit API snapshots are unchanged after upgrade")
+        feature_snapshot.update(procurement_inventory_features(h))
         stable = snapshot(db)
         h.stop_service()
         h.spawn(h.root / "SunYu_ERP.exe", [], "restart")

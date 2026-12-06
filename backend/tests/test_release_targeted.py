@@ -6,6 +6,7 @@ import json
 import sqlite3
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -29,27 +30,27 @@ def release(tag):
 
 
 def test_build_requires_source_version_and_current_verified_baseline(targeted):
-    assert targeted.validate_request('build', 'v1.2.17', '1.2.17', release('v1.2.16')) == '1.2.17'
+    assert targeted.validate_request('build', 'v1.2.18', '1.2.18', release('v1.2.17')) == '1.2.18'
     with pytest.raises(ValueError, match='源码'):
-        targeted.validate_request('build', 'v1.2.17', '1.2.16', release('v1.2.16'))
+        targeted.validate_request('build', 'v1.2.18', '1.2.17', release('v1.2.17'))
     with pytest.raises(ValueError, match='latest'):
-        targeted.validate_request('build', 'v1.2.17', '1.2.17', release('v1.2.14'))
+        targeted.validate_request('build', 'v1.2.18', '1.2.18', release('v1.2.14'))
 
 
-@pytest.mark.parametrize('mode,tag', [('publish', 'v1.2.17'), ('build', '1.2.17'),
-                                      ('build', 'v1.2.17;exit'), ('online', '../v1.2.17')])
+@pytest.mark.parametrize('mode,tag', [('publish', 'v1.2.18'), ('build', '1.2.18'),
+                                      ('build', 'v1.2.18;exit'), ('online', '../v1.2.18')])
 def test_untrusted_mode_or_tag_cannot_select_a_command(targeted, mode, tag):
     with pytest.raises(ValueError):
-        targeted.validate_request(mode, tag, '1.2.17', release('v1.2.16'))
+        targeted.validate_request(mode, tag, '1.2.18', release('v1.2.17'))
 
 
 def test_online_accepts_only_complete_published_current_version(targeted):
-    assert targeted.validate_request('online', 'v1.2.17', '1.2.17', release('v1.2.17')) == '1.2.17'
-    for bad in ({**release('v1.2.17'), 'draft': True},
-                {**release('v1.2.17'), 'prerelease': True},
-                {**release('v1.2.17'), 'assets': []}, release('v1.2.16')):
+    assert targeted.validate_request('online', 'v1.2.18', '1.2.18', release('v1.2.18')) == '1.2.18'
+    for bad in ({**release('v1.2.18'), 'draft': True},
+                {**release('v1.2.18'), 'prerelease': True},
+                {**release('v1.2.18'), 'assets': []}, release('v1.2.17')):
         with pytest.raises(ValueError):
-            targeted.validate_request('online', 'v1.2.17', '1.2.17', bad)
+            targeted.validate_request('online', 'v1.2.18', '1.2.18', bad)
 
 
 def test_baseline_checksum_is_mandatory(targeted, tmp_path, monkeypatch):
@@ -75,7 +76,7 @@ def test_downloaded_artifact_must_match_original_inventory(targeted, tmp_path):
     returned = tmp_path / 'returned'
     returned.mkdir()
     (returned / 'sourcehash.json').write_bytes(b'abc')
-    manifest = {'version': '1.2.17', 'files': {
+    manifest = {'version': '1.2.18', 'files': {
         'sourcehash.json': 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad'}}
     (returned / 'artifact-manifest.json').write_text(json.dumps(manifest))
     targeted.verify_returned_artifact(returned, manifest)
@@ -91,19 +92,19 @@ def test_downloaded_artifact_must_match_original_inventory(targeted, tmp_path):
 def test_downloaded_manifest_cannot_rewrite_expected_hashes(targeted, tmp_path):
     returned = tmp_path / 'returned'
     returned.mkdir()
-    (returned / 'artifact-manifest.json').write_text('{"version":"1.2.17","files":{}}')
+    (returned / 'artifact-manifest.json').write_text('{"version":"1.2.18","files":{}}')
     with pytest.raises(ValueError, match='清单'):
-        targeted.verify_returned_artifact(returned, {'version': '1.2.17', 'files': {'sourcehash.json': 'a'*64}})
+        targeted.verify_returned_artifact(returned, {'version': '1.2.18', 'files': {'sourcehash.json': 'a'*64}})
 
 
 @pytest.fixture
 def artifact_return(targeted, tmp_path, monkeypatch):
     batch = tmp_path / 'batch'
-    targeted.register_batch(batch, '1.2.17')
+    targeted.register_batch(batch, '1.2.18')
     (batch / 'verification').mkdir()
-    (batch / 'verification/inputs.json').write_text('{"version":"1.2.17"}')
+    (batch / 'verification/inputs.json').write_text('{"version":"1.2.18"}')
     (batch / 'artifact').mkdir()
-    manifest = {'version': '1.2.17', 'files': {
+    manifest = {'version': '1.2.18', 'files': {
         'sourcehash.json': 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad'}}
     (batch / 'artifact/artifact-manifest.json').write_text(json.dumps(manifest))
     elapsed = [0.0]
@@ -233,3 +234,30 @@ def test_no_migration_still_rejects_changed_old_business_rows(feature_verifier, 
 ])
 def test_current_updater_mirror_result_uses_only_its_own_check_logs(feature_verifier, logs, expected):
     assert feature_verifier.mirror_check_result(logs) == expected
+
+
+def test_v1218_packaged_feature_checks_use_real_isolated_routes(feature_verifier, tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    from backend.app.main import create_app
+    from backend.tests.features.test_business_access import NoScheduler
+
+    config = tmp_path / 'config.json'
+    config.write_text(json.dumps({'data_dir': str(tmp_path / 'DATA'), 'backup_enabled': False,
+                                 'session_secret': 'synthetic-release-verification-secret-32'}))
+    app = create_app(config_path=config, scheduler_factory=NoScheduler)
+    with TestClient(app, base_url='http://127.0.0.1', client=('127.0.0.1', 12345)) as owner:
+        feature_verifier.write(owner, 'POST', '/api/auth/bootstrap', {
+            'username': 'owner', 'display_name': '合成主账号', 'password': 'SyntheticOwner123'})
+        company = feature_verifier.write(owner, 'POST', '/api/companies', {
+            'name': '成品合成供应商', **dict.fromkeys(('taxpayer_id', 'registered_address',
+                'registered_phone', 'bank_name', 'bank_account', 'notes'))}, 201)
+        monkeypatch.setattr(feature_verifier.httpx, 'Client', lambda **kwargs: TestClient(
+            app, base_url=str(kwargs['base_url']), client=('127.0.0.1', 12346)))
+        h = SimpleNamespace(client=owner, workflow_company=company, report={}, output=tmp_path,
+                            checked=lambda message: None)
+        state = feature_verifier.procurement_inventory_features(h)
+        assert h.report['procurement_inventory']['batch_idempotency']
+        assert h.report['procurement_inventory']['failed_batch_atomic']
+        assert h.report['procurement_inventory']['net_value_cents'] == 800
+        assert {path: feature_verifier.get(owner, path) for path in state} == state
